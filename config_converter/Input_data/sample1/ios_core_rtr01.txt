@@ -70,3 +70,11 @@ line vty 0 4
  login
 !
 end
+
+CORE-RTR01#show cdp neighbors
+Capability Codes: R - Router, S - Switch, I - IGMP, s - Supports-STP-Dispute
+
+Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID
+DIST-SW01        Gig 0/1           120        R S I       WS-C3750  Gig 0/1
+LAB-MGMT(LABSERIAL)
+                 mgmt0             120        R S I s     N9K-LAB   Eth1/40

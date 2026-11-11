@@ -117,6 +117,7 @@ except ImportError:  # pragma: no cover -- stdlib-only fallback (DESIGN.md 4.3.4
 
 from . import layout
 from .config_parser import AclDefinition, IPv4Addr, IPv6Addr, ParsedConfig, ParsedInterface
+from .neighbor_parser import NeighborEntry, canonical_port_name, hostname_from_device_id
 from .ns_model import (
     NSDevice, NSIPAssignment, NSL1Link, NSL2Segment, NSModel,
     NSPortChannel, NSSubInterface, NSVirtualPort, build_area_layout,
@@ -1357,6 +1358,7 @@ def synthesize_inferred_peers(
     unmatched: List[SubnetCandidate],
     wan_scores: Dict[Tuple[str, str], float],
     cfg: Dict,
+    type_counters: Optional[Dict[str, int]] = None,
 ) -> Tuple[List[NSDevice], List[NSL1Link]]:
     """Requirement E (+ requirement H's WAN-cloud special case).
 
@@ -1427,7 +1429,8 @@ def synthesize_inferred_peers(
     """
     devices: List[NSDevice] = []
     links: List[NSL1Link] = []
-    type_counters: Dict[str, int] = {}
+    if type_counters is None:
+        type_counters = {}
     port_counters: Dict[str, int] = {}
     aggregate = cfg.get("aggregate_access_peers", True)
     threshold = cfg.get("wan_confidence_threshold", 0.5)
@@ -2858,6 +2861,8 @@ class MapperReport:
     inferred_connectivity_links: int = 0  # links added by ensure_full_connectivity() (DESIGN.md 4.6)
     network_groups: int = 0             # connected components found by compute_tiers_and_areas() (requirement D, DESIGN.md 4.4)
     notes: List[str] = field(default_factory=list)
+    neighbor_l1_links: int = 0
+    neighbor_rows: List[Tuple[str, str]] = field(default_factory=list)
     # The actual excluded MatchResult objects (DESIGN.md 4.3.9), so convert.py's
     # main() can call write_excluded_links_csv(report.excluded_candidates, ...)
     # without build_model() needing a wider return signature. build_model()
@@ -2870,7 +2875,233 @@ class MapperReport:
     closed_device_details: List[str] = field(default_factory=list)
 
 
-def build_model(configs: Dict[str, ParsedConfig], cfg: Dict) -> Tuple[NSModel, List["sten.StencilMapping"], MapperReport]:
+def _new_dummy(
+    stencil_type: str,
+    kind: str,
+    reason: str,
+    type_counters: Dict[str, int],
+    endpoint: bool,
+) -> NSDevice:
+    code = sten.DUMMY_TYPE_CODES[stencil_type]
+    type_counters[code] = type_counters.get(code, 0) + 1
+    name = f"Dummy_{code}_{type_counters[code]}"
+    return NSDevice(
+        name=name,
+        area="default",
+        row=_TIER.get(stencil_type, 6),
+        stencil=sten.map_inferred_peer(name, kind, reason=reason),
+        is_endpoint=endpoint,
+        default_color=GRAY,
+    )
+
+
+def apply_neighbor_links(
+    entries: List[NeighborEntry],
+    configs: Dict[str, ParsedConfig],
+    type_counters: Dict[str, int],
+) -> Tuple[List[NSDevice], List[NSL1Link], Set[Tuple[str, str]], List[str], List[Tuple[str, str]]]:
+    """Turn CDP/LLDP rows into L1 links.
+
+    A port with two or more distinct neighbors gets one ``Dummy_L2_<n>``
+    and a star. The same neighbor on two ports is two cables. Management
+    ports and MAC-only port IDs are reported and not drawn. CDP wins when
+    it disagrees with LLDP. A neighbor that is not in the input becomes a
+    ``Dummy_RT_<n>`` peer. IOS-XR and ASA/FTD CDP rows are dropped.
+    """
+    devices: List[NSDevice] = []
+    links: List[NSL1Link] = []
+    claimed: Set[Tuple[str, str]] = set()
+    notes: List[str] = []
+    rows: List[Tuple[str, str]] = []
+    if not entries:
+        return devices, links, claimed, notes, rows
+
+    by_name: Dict[str, str] = {}
+    owners: Dict[str, str] = {}
+    for name, parsed in configs.items():
+        by_name.setdefault(name.lower(), name)
+        short = name.split(".")[0].lower()
+        by_name.setdefault(short, name)
+        if parsed.source_filename:
+            owners[parsed.source_filename] = name
+
+    def lookup(token: Optional[str]) -> Optional[str]:
+        if not token:
+            return None
+        key = hostname_from_device_id(token).lower()
+        return by_name.get(key) or by_name.get(token.strip().lower())
+
+    skipped_families: Set[Tuple[str, str]] = set()
+    grouped: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
+
+    for entry in entries:
+        owner = owners.get(entry.source_label)
+        local = lookup(entry.local_prompt)
+        if local is None and entry.local_prompt:
+            prompt_name = hostname_from_device_id(entry.local_prompt)
+            if owner and prompt_name.lower() == owner.lower():
+                local = owner
+            else:
+                rows.append((
+                    "unmatched",
+                    f"{entry.source_label}: prompt {entry.local_prompt} is not a device in the input",
+                ))
+                continue
+        if local is None:
+            stem = entry.source_label.replace("\\", "/").split("/")[-1]
+            local = owner or lookup(stem)
+        if local is None:
+            rows.append((
+                "unmatched",
+                f"{entry.source_label}: neighbor show could not be matched to a device",
+            ))
+            continue
+
+        family = (configs[local].os_family or "").lower()
+        if entry.protocol == "cdp" and family in ("iosxr", "asa"):
+            key = (local, family)
+            if key not in skipped_families:
+                skipped_families.add(key)
+                why = "IOS-XR" if family == "iosxr" else "ASA/FTD"
+                rows.append(("ignored", f"{why} CDP on {local} is not used"))
+            continue
+
+        local_port = canonical_port_name(entry.local_port)
+        remote_port = canonical_port_name(entry.remote_port)
+        raw = entry.raw_device_id
+        remote_label = entry.remote_name
+        if raw and raw != entry.remote_name:
+            remote_label = f"{entry.remote_name} [{raw}]"
+        if entry.management or entry.mac_port:
+            why = "management" if entry.management else "MAC port id"
+            rows.append((
+                entry.protocol.upper(),
+                f"{why}, not drawn: {local} {local_port} -- {remote_label} {remote_port}",
+            ))
+            continue
+
+        remote = lookup(entry.remote_name)
+        grouped[(local, local_port)].append({
+            "protocol": entry.protocol,
+            "remote": remote or entry.remote_name,
+            "known": remote is not None,
+            "remote_port": remote_port,
+            "label": remote_label,
+        })
+
+    unknown_devices: Dict[str, str] = {}
+    unknown_ports: Dict[str, int] = {}
+
+    def router_for(peer_key: str, peer_label: str) -> Tuple[str, str]:
+        existing = unknown_devices.get(peer_key)
+        if existing:
+            idx = unknown_ports[existing]
+            unknown_ports[existing] = idx + 1
+            return existing, f"Dummy {idx}"
+        device = _new_dummy(
+            sten.NS_ROUTER, "peer",
+            f"CDP/LLDP neighbor {peer_label} is not in the input",
+            type_counters, True,
+        )
+        devices.append(device)
+        unknown_devices[peer_key] = device.name
+        unknown_ports[device.name] = 1
+        return device.name, "Dummy 0"
+
+    for (local, local_port), observations in grouped.items():
+        cdp = [item for item in observations if item["protocol"] == "cdp"]
+        lldp = [item for item in observations if item["protocol"] == "lldp"]
+        if cdp and lldp:
+            cdp_peers = {item["remote"] for item in cdp}
+            lldp_peers = {item["remote"] for item in lldp}
+            if cdp_peers != lldp_peers:
+                rows.append((
+                    "note",
+                    f"CDP preferred over LLDP on {local} {local_port}; "
+                    f"LLDP saw {', '.join(sorted(lldp_peers))}",
+                ))
+                chosen = cdp
+                source = "CDP"
+            else:
+                chosen = cdp
+                source = "CDP+LLDP"
+        elif cdp:
+            chosen = cdp
+            source = "CDP"
+        else:
+            chosen = lldp
+            source = "LLDP"
+
+        unique: List[dict] = []
+        seen: Set[str] = set()
+        for item in chosen:
+            if item["remote"] in seen:
+                continue
+            seen.add(item["remote"])
+            unique.append(item)
+        if not unique:
+            continue
+
+        if len(unique) >= 2:
+            switch = _new_dummy(
+                sten.NS_SWITCH, "l2_switch",
+                f"{len(unique)} CDP/LLDP neighbors on {local} {local_port}",
+                type_counters, False,
+            )
+            devices.append(switch)
+            links.append(NSL1Link(
+                a_device=local, a_port=local_port,
+                b_device=switch.name, b_port="Dummy 0",
+            ))
+            claimed.add((local, local_port))
+            rows.append((source, f"{local} {local_port} -- {switch.name} Dummy 0 ({len(unique)} neighbors)"))
+            for offset, item in enumerate(unique, start=1):
+                if item["known"]:
+                    peer, peer_port = item["remote"], item["remote_port"]
+                    claimed.add((peer, peer_port))
+                else:
+                    peer, peer_port = router_for(item["remote"], item["label"])
+                links.append(NSL1Link(
+                    a_device=switch.name, a_port=f"Dummy {offset}",
+                    b_device=peer, b_port=peer_port,
+                ))
+                rows.append((source, f"{switch.name} Dummy {offset} -- {item['label']} {peer_port}"))
+            continue
+
+        item = unique[0]
+        if item["known"]:
+            peer, peer_port = item["remote"], item["remote_port"]
+            claimed.add((peer, peer_port))
+            shown = item["label"]
+        else:
+            peer, peer_port = router_for(item["remote"], item["label"])
+            shown = f"{peer} ({item['label']} not in input)"
+        links.append(NSL1Link(
+            a_device=local, a_port=local_port,
+            b_device=peer, b_port=peer_port,
+        ))
+        claimed.add((local, local_port))
+        rows.append((source, f"{local} {local_port} -- {shown} {peer_port}"))
+
+    if links:
+        notes.append(
+            f"CDP/LLDP drew {len(links)} L1 link(s). "
+            "Ports named by a neighbor table are not also subnet-matched."
+        )
+    if rows:
+        notes.append(
+            f"CDP/LLDP report rows: {len(rows)} "
+            "(see the Neighbor links section)."
+        )
+    return devices, links, claimed, notes, rows
+
+
+def build_model(
+    configs: Dict[str, ParsedConfig],
+    cfg: Dict,
+    neighbor_entries: Optional[List[NeighborEntry]] = None,
+    neighbor_notes: Optional[List[str]] = None,
+) -> Tuple[NSModel, List["sten.StencilMapping"], MapperReport]:
     """Top-level orchestration — the config_converter equivalent of every
     other converter's ``<platform>_mapper.build_model()``.
 
@@ -2946,6 +3177,9 @@ def build_model(configs: Dict[str, ParsedConfig], cfg: Dict) -> Tuple[NSModel, L
         closed device straight to ``cfg['isolated_area_name']``.
     """
     report = MapperReport()
+    if neighbor_notes:
+        report.notes.extend(neighbor_notes)
+        report.neighbor_rows.extend(("ignored", note) for note in neighbor_notes)
     model = NSModel()
     mappings: List[sten.StencilMapping] = []
 
@@ -3028,6 +3262,33 @@ def build_model(configs: Dict[str, ParsedConfig], cfg: Dict) -> Tuple[NSModel, L
     # applied once, generically, over every link source this step produced.
     l1_links = _drop_cross_isolation_links(l1_links, closed_devices)
 
+    # CDP/LLDP links are adopted before requirement E so a port that already
+    # has a neighbor cable is not also given a subnet peer. Management and
+    # MAC-only rows stay in the report and do not claim a port.
+    neighbor_devices, neighbor_links, _claimed, neighbor_link_notes, neighbor_rows = (
+        apply_neighbor_links(neighbor_entries or [], configs, type_counters)
+    )
+    neighbor_links = _drop_cross_isolation_links(neighbor_links, closed_devices)
+    claimed = {(lk.a_device, lk.a_port) for lk in neighbor_links}
+    claimed.update((lk.b_device, lk.b_port) for lk in neighbor_links)
+    l1_links = [
+        lk for lk in l1_links
+        if (lk.a_device, lk.a_port) not in claimed and (lk.b_device, lk.b_port) not in claimed
+    ]
+    unmatched = [
+        cand for cand in unmatched
+        if (cand.device, normalise_port_name(cand.interface)) not in claimed
+    ]
+    for dev in neighbor_devices:
+        model.devices[dev.name] = dev
+        stencil_tiers.setdefault(dev.name, _TIER.get(dev.stencil.stencil_type, 6))
+    l1_links.extend(neighbor_links)
+    report.notes.extend(neighbor_link_notes)
+    report.neighbor_rows.extend(neighbor_rows)
+    report.neighbor_l1_links = len(neighbor_links)
+    report.inferred_l2_switches += sum(1 for dev in neighbor_devices if dev.name.startswith("Dummy_L2_"))
+    report.inferred_peers += sum(1 for dev in neighbor_devices if dev.name.startswith("Dummy_RT_"))
+
     # Step 2 (requirement H): WAN scoring, plus the 'no_matching_peer_in_corpus'
     # booster (DESIGN.md 4.8) now that requirement C's matching is known.
     wan_scores = compute_wan_scores(configs, cfg)
@@ -3060,7 +3321,9 @@ def build_model(configs: Dict[str, ParsedConfig], cfg: Dict) -> Tuple[NSModel, L
     # inferred peers participate in the SAME connected-component/tier graph
     # as real devices (DESIGN.md 4.4 item 5 -- a degree==1 inferred leaf
     # naturally lands on tier 7 via layout.calculate_tier_by_device_role()).
-    inferred_devices, inferred_links = synthesize_inferred_peers(unmatched, wan_scores, cfg)
+    inferred_devices, inferred_links = synthesize_inferred_peers(
+        unmatched, wan_scores, cfg, type_counters
+    )
     for dev in inferred_devices:
         model.devices[dev.name] = dev
         if dev.name != "Dummy_CL_1":

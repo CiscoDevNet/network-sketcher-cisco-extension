@@ -8,7 +8,7 @@ devices per file, or a mix — see `DESIGN.md` section 4.1.1).
 
 | Subdirectory | Description |
 |---|---|
-| [`sample1/`](sample1/README.md) | Phase-1 reference lab — 7 files / 13 devices across IOS, IOS-XE, NX-OS, IOS-XR, and ASA(FTD/FDM) |
+| [`sample1/`](sample1/README.md) | Reference lab: the original running-configs, mixed CDP/LLDP show text, and one VXLAN EVPN leaf pair |
 
 Quick start:
 

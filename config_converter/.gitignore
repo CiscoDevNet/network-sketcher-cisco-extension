@@ -23,6 +23,13 @@ Input_data/*
 !Input_data/sample1/iosxr_edge01.txt
 !Input_data/sample1/nxos_core01.txt
 !Input_data/sample1/asa_fw01.txt
+!Input_data/sample1/host_web01.txt
+!Input_data/sample1/ios_edge_rtr04.txt
+!Input_data/sample1/nxos_leaf01.txt
+!Input_data/sample1/nxos_leaf02.txt
+!Input_data/sample1/show_edge_xr01.txt
+!Input_data/sample1/show_leaf01.txt
+!Input_data/sample1/show_nxos_core01.txt
 
 # Generated artifacts if ever written next to the script
 ns_commands*.txt

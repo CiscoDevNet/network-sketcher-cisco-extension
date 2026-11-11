@@ -21,7 +21,8 @@ Usage (once implemented; run as a module from the repository root)::
     python -m config_converter.src.convert \\
         --input  config_converter/Input_data/sample1/ \\
         [--out    config_converter/Output_data/ns_commands.txt] \\
-        [--config config_converter/config_converter_to_ns_config.json]
+        [--config config_converter/config_converter_to_ns_config.json] \\
+        [--mode   underlay|overlay|both]
 
 Outputs (written to the same directory as ``--out``, TODO once build_model /
 build_command_script are implemented):
@@ -61,6 +62,9 @@ except (AttributeError, ValueError):
     pass
 
 from .config_parser import parse_all
+from .neighbor_parser import extract_neighbor_entries_from_map, split_show_only_texts
+from .overlay_parser import OVERLAY_TITLES
+from .overlay_stitch import build_overlay_model, write_overlay_report
 from .topology_mapper import build_model, write_excluded_links_csv
 from .stencil_mapper import to_csv_rows
 from .ns_command_builder import build_command_script
@@ -390,7 +394,8 @@ def _write_report(path: pathlib.Path, report, n_commands: int) -> None:
         "# config_converter -> Network Sketcher — Conversion Report\n",
         "## Counts\n",
         f"- **devices**: {report.devices}",
-        f"- **l1_links (matched from same-subnet pairing)**: {report.l1_links}",
+        f"- **l1_links**: {report.l1_links}",
+        f"- **neighbor_l1_links (CDP/LLDP, included in l1_links)**: {getattr(report, 'neighbor_l1_links', 0)}",
         f"- **inferred_peers (requirement E)**: {report.inferred_peers}",
         f"- **inferred_l2_switches (requirement C L2 inference gate, DESIGN.md 4.3.3)**: {report.inferred_l2_switches}",
         f"- **ambiguous_matches (requirement C tie-breaks)**: {report.ambiguous_matches}",
@@ -407,6 +412,15 @@ def _write_report(path: pathlib.Path, report, n_commands: int) -> None:
     for note in report.notes:
         lines.append(f"- {note}")
     lines.append("")
+    neighbor_rows = getattr(report, "neighbor_rows", None) or []
+    if neighbor_rows:
+        lines.append("## Neighbor links (CDP / LLDP)\n")
+        lines.append("| Source | Detail |")
+        lines.append("| --- | --- |")
+        for source, detail in neighbor_rows:
+            safe = detail.replace("|", "/")
+            lines.append(f"| {source} | {safe} |")
+        lines.append("")
     if getattr(report, "closed_device_details", None):
         lines.append("## Isolated devices (requirement G, DESIGN.md 4.7.1)\n")
         for detail in report.closed_device_details:
@@ -428,7 +442,26 @@ def main(argv: Optional[list] = None) -> int:
                              "Default: ns_commands.txt")
     parser.add_argument("--config", "-c", default=None, metavar="CONFIG_JSON",
                         help="Path to config_converter_to_ns_config.json (optional).")
+    parser.add_argument(
+        "--mode", "-m",
+        choices=["underlay", "overlay", "both"],
+        default="underlay",
+        help="'underlay' (default) writes the current L1/L2/L3 script; "
+             "'overlay' writes one integrated overlay script (VXLAN EVPN, SD-WAN, "
+             "L3VPN found in the configs); 'both' writes the two.",
+    )
+    parser.add_argument(
+        "--overlay",
+        choices=["auto", "evpn", "sdwan", "l3vpn"],
+        action="append",
+        default=None,
+        metavar="TYPE",
+        help="Overlay types to draw (repeatable): auto (default, every type found), "
+             "evpn, sdwan, l3vpn.",
+    )
     args = parser.parse_args(argv)
+    write_underlay = args.mode in ("underlay", "both")
+    write_overlay = args.mode in ("overlay", "both")
 
     input_dir = pathlib.Path(args.input).resolve()
     out_path = pathlib.Path(args.out).resolve()
@@ -445,34 +478,92 @@ def main(argv: Optional[list] = None) -> int:
     print(f"        {len(raw_configs)} file(s) found")
 
     print("[2/4] Parsing running-configs ...")
-    parsed = parse_all(raw_configs)
+    device_texts, show_texts = split_show_only_texts(raw_configs)
+    parsed = parse_all(device_texts)
+    neighbor_entries, neighbor_notes = extract_neighbor_entries_from_map(
+        {**device_texts, **show_texts}
+    )
+    if show_texts:
+        print(f"        {len(show_texts)} show-only neighbor file(s) matched by prompt")
 
     print("[3/4] Inferring topology + building NSModel ...")
-    model, mappings, report = build_model(parsed, cfg)
+    model, mappings, report = build_model(
+        parsed, cfg, neighbor_entries=neighbor_entries, neighbor_notes=neighbor_notes,
+    )
     script = build_command_script(model)
     _note_dropped_ips(script, report.notes)
     n_commands = sum(script.counts.values())
 
     print("[4/4] Writing outputs ...")
     script_name = f"{stem}_config.txt"
-    (out_dir / script_name).write_text(script.text(), encoding="utf-8")
-    (out_dir / "ns_model_config.json").write_text(
-        json.dumps(model_to_dict(model), indent=2, ensure_ascii=False), encoding="utf-8")
-    _write_csv(out_dir / "config_inventory.csv", to_csv_rows(mappings))
-    _write_report(out_dir / "config_report.md", report, n_commands)
-    # DESIGN.md 4.3.9, decision 5: report.excluded_candidates (populated by
-    # build_model() via infer_l1_links_from_subnets()) is the list of RFC1918
-    # cross-site conflicts with no distinguishing evidence. Always write the
-    # file (even if empty, header-only) so its presence/absence is not itself
-    # a signal a user has to infer.
-    write_excluded_links_csv(report.excluded_candidates, out_dir / "config_excluded_links.csv")
-
-    print(f"  devices={report.devices} l1_links={report.l1_links} commands={n_commands}")
-    for note in report.notes:
-        print(f"  [note] {note}")
-    print(f"  -> {script_name}, ns_model_config.json, config_inventory.csv, config_report.md, config_excluded_links.csv")
+    if write_underlay:
+        (out_dir / script_name).write_text(script.text(), encoding="utf-8")
+        (out_dir / "ns_model_config.json").write_text(
+            json.dumps(model_to_dict(model), indent=2, ensure_ascii=False), encoding="utf-8")
+        _write_csv(out_dir / "config_inventory.csv", to_csv_rows(mappings))
+        _write_report(out_dir / "config_report.md", report, n_commands)
+        # DESIGN.md 4.3.9, decision 5: report.excluded_candidates (populated by
+        # build_model() via infer_l1_links_from_subnets()) is the list of RFC1918
+        # cross-site conflicts with no distinguishing evidence. Always write the
+        # file (even if empty, header-only) so its presence/absence is not itself
+        # a signal a user has to infer.
+        write_excluded_links_csv(report.excluded_candidates, out_dir / "config_excluded_links.csv")
+        print(f"  devices={report.devices} l1_links={report.l1_links} commands={n_commands}")
+        for note in report.notes:
+            print(f"  [note] {note}")
+        print(f"  -> {script_name}, ns_model_config.json, config_inventory.csv, config_report.md, config_excluded_links.csv")
+    if write_overlay:
+        _write_overlay(args, out_dir, stem, model, device_texts, parsed)
     print("\n[Done] All outputs written to:", out_dir)
     return 0
+
+
+def _raw_for_devices(parsed: Dict[str, Any], device_texts: Dict[str, str]) -> Dict[str, str]:
+    """Running-config text keyed by the same hostname ``parse_all`` used."""
+    raw: Dict[str, str] = {}
+    for name, cfg in parsed.items():
+        label = getattr(cfg, "source_filename", None)
+        if label and label in device_texts:
+            raw[name] = device_texts[label]
+    return raw
+
+
+def _write_overlay(args: argparse.Namespace, out_dir: pathlib.Path, stem: str,
+                   underlay, device_texts: Dict[str, str], parsed: Dict[str, Any]) -> None:
+    """Write the integrated overlay. With no overlay found, draw the underlay."""
+    print("[4b] Building integrated overlay ...")
+    wanted = args.overlay or ["auto"]
+    stencils = {name: dev.stencil for name, dev in underlay.devices.items()}
+    result = build_overlay_model(
+        underlay, stencils, _raw_for_devices(parsed, device_texts), parsed, wanted=wanted,
+    )
+    explicit = [t for t in wanted if t != "auto"]
+    missing = [t for t in explicit if t not in result.found]
+    found_text = ", ".join(OVERLAY_TITLES[t] for t in result.found) or "none"
+    problem = ""
+    if not result.found:
+        problem = ("No overlay configuration (VXLAN EVPN / SD-WAN / L3VPN) was found "
+                   "in the configs.")
+    elif missing:
+        problem = (f"Requested overlay type(s) not found in the configs: "
+                   f"{', '.join(OVERLAY_TITLES[t] for t in missing)} (found: {found_text}).")
+    if problem:
+        print(f"[WARN] {problem}", file=sys.stderr)
+        if not result.drawn:
+            print("        The overlay script is the underlay drawing.", file=sys.stderr)
+
+    overlay_devices = set(result.model.devices) - result.canvas.underlay_devices
+    script = build_command_script(result.model, port_info_unknown=overlay_devices)
+    overlay_name = f"{stem}_config_overlay.txt"
+    (out_dir / overlay_name).write_text(script.text(), encoding="utf-8")
+    (out_dir / "ns_model_overlay.json").write_text(
+        json.dumps(model_to_dict(result.model), indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    write_overlay_report(out_dir / "overlay_report.md", result, [], problem)
+    print(f"  overlay found    : {found_text}")
+    print(f"  -> {overlay_name}, ns_model_overlay.json, overlay_report.md")
+    print(f"         {len(result.model.devices)} device(s), {len(result.model.l1_links)} link(s)")
 
 
 if __name__ == "__main__":

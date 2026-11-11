@@ -1,0 +1,5 @@
+NXOS-CORE01#show lldp neighbors
+Device ID          Local Intf        Hold-time  Capability  Port ID
+EDGE-RTR04         Eth1/1            120        R           Gi0/0
+
+Total entries displayed: 1

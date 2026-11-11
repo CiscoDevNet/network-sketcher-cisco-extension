@@ -55,7 +55,7 @@ issues. Tools are listed alphabetically.
 | Catalyst Center | [`catc_converter`](./catc_converter/) | Convert an SD-Access campus into two diagrams: the physical **underlay** (core/distribution/access) and the logical **overlay** (Virtual Network / anycast gateway). | Catalyst Center model via read-only Intent REST API (`fetch_from_catc`) → JSON |
 | Catalyst SD-WAN | [`sdwan_converter`](./sdwan_converter/) | Convert a vManage-managed SD-WAN fabric into two diagrams: the physical **underlay** (VPN0 transport circuits above each Edge, its real Service VPN LAN ports below it, and the controllers attached to the transport their observed control connections use) and the Service VPN **overlay** (one waypoint cloud per VRF — e.g. Corporate / PCI / Guest — above each Edge, its real VRF LAN ports on a synthetic per-Edge LAN switch below it). | vManage model via read-only REST API (`fetch_from_vmanage`) → JSON |
 | Cisco Modeling Labs (CML) | [`cml_converter`](./cml_converter/) | Convert a CML topology YAML (+ embedded running-configs) into Network Sketcher commands: the physical **underlay** (default) and, with `--mode overlay`, one integrated **overlay** of the VXLAN EVPN, SD-WAN and L3VPN found in the configs (VRF gateways / Service VPN and VRF clouds, one area per SD-WAN site, with the handoffs between them). | CML lab YAML (local file), or labs via read-only REST API (`fetch_from_cml`) → JSON |
-| Config files (IOS / IOS-XE / NX-OS / IOS-XR / ASA) | [`config_converter`](./config_converter/) | Reconstruct L1/L2/L3 from `show running-config` text files (subnet-based topology inference; no live device connection). | Running-config text files (local directory) |
+| Config files (IOS / IOS-XE / NX-OS / IOS-XR / ASA) | [`config_converter`](./config_converter/) | Reconstruct the physical **underlay** (default) from `show running-config` text: a CDP/LLDP neighbor row draws that port, and a port with no neighbor row is inferred from its subnet. With `--mode overlay`, draw one integrated **overlay** of the VXLAN EVPN, SD-WAN and L3VPN found in the configs. No live device connection. | Running-config text, plus optional `show cdp neighbors` / `show lldp neighbors` in the same file or a separate file (local directory) |
 | Cyber Vision | [`cv_converter`](./cv_converter/) | Build an OT topology (Purdue / IEC 62443 / CPwE zones) from Cyber Vision asset + activity exports. | Cisco Cyber Vision networkNodes + activities CSV (local files) |
 | Meraki | [`meraki_converter`](./meraki_converter/) | Convert a Meraki organization into a Network Sketcher command script reconstructing L1/L2/L3. | Meraki org via read-only Dashboard API v1 (`fetch_from_meraki`) → JSON |
 | Nexus Dashboard Fabric Controller | [`nd_converter`](./nd_converter/) | Convert an NDFC VXLAN EVPN fabric into two diagrams: the physical **underlay** (leaf/spine/border) and the logical **overlay** (VRF / Network / anycast gateway). | NDFC model via read-only REST API (`fetch_from_nd`) → JSON |
@@ -137,7 +137,7 @@ network-sketcher-cisco-extension/
 ├── aci_converter/       ← ACI fabric (REST API) → underlay + overlay
 ├── catc_converter/      ← Catalyst Center (REST API) → underlay + overlay
 ├── cml_converter/       ← CML YAML → L1/L2/L3
-├── config_converter/    ← running-config text → L1/L2/L3 (inferred)
+├── config_converter/    ← running-config text → underlay (default) + optional EVPN/SD-WAN/L3VPN overlay
 ├── cv_converter/        ← Cyber Vision CSV → OT (Purdue / IEC 62443)
 ├── fmc_converter/       ← Secure Firewall Management Center (REST API) → firewall areas
 ├── meraki_converter/    ← Meraki org (Dashboard API) → L1/L2/L3
@@ -177,8 +177,9 @@ the others.
 - [Cisco Modeling Labs](https://developer.cisco.com/modeling-labs/) — the
   network simulation platform used as the data source for `cml_converter`.
 - Cisco IOS / IOS-XE / NX-OS / IOS-XR / ASA running-config exports — the
-  local text files that feed `config_converter` (subnet-inferred topology; no
-  platform API at conversion time).
+  local text files that feed `config_converter` (CDP/LLDP when present,
+  otherwise subnet inference; optional VXLAN EVPN / SD-WAN / L3VPN overlay;
+  no platform API at conversion time).
 - [Cisco Cyber Vision](https://www.cisco.com/site/us/en/products/security/industrial-security/cyber-vision/index.html)
   — the OT/ICS visibility platform whose asset + activity exports feed `cv_converter`.
 - [Cisco Meraki](https://meraki.cisco.com/) — the cloud-managed networking

@@ -79,3 +79,30 @@ quoting, and LAG name alignment with IP assignment).
 > candidates is structurally identifiable as a `real_hub`). See
 > `DESIGN.md` section 4.3.6 for the `real_hub` strategy and k>=3 matching
 > behaviour exercised by larger multi-device corpora.
+
+## Neighbor tables and an EVPN leaf pair
+
+The seven running-configs above stay. The files below add mixed CDP/LLDP
+evidence and one VXLAN EVPN leaf pair. Addresses stay in RFC 5737 / RFC 1918.
+The tenant subnet is `192.0.2.128/25` (the upper half of `192.0.2.0/24`) so it
+does not join the management addresses `192.0.2.60/24` and `192.0.2.70/24`,
+or the campus `10.10.10.0/24`. `asa_fw01.txt` has no neighbor table.
+
+| File | What it adds |
+|---|---|
+| `ios_core_rtr01.txt` | Same file: `show cdp neighbors`. `GigabitEthernet0/1` confirms `DIST-SW01` `GigabitEthernet0/1`. One `mgmt0` row is reported and not drawn. |
+| `ios_access_sw01.txt` | Same file: `show lldp neighbors`. IP-less trunk `GigabitEthernet0/1` to `DIST-SW01` `GigabitEthernet0/2`. This pair is not CDP. |
+| `show_nxos_core01.txt` | Show only. Prompt `NXOS-CORE01`. LLDP `Ethernet1/1` to `EDGE-RTR04` `GigabitEthernet0/0`. `nxos_core01.txt` has no show output. |
+| `ios_edge_rtr04.txt` | `EDGE-RTR04` at `198.51.100.10/30`, the other end of `NXOS-CORE01` `Ethernet1/1` (`198.51.100.9/30`). |
+| `show_edge_xr01.txt` | Show only. IOS-XR LLDP on member `GigabitEthernet0/0/0/0` toward `LAB-XR-PEER`, plus `sh cdp neig` in the same file. LLDP is used. CDP is not read. |
+| `nxos_leaf01.txt` | `LEAF01` config and CDP. Trunk `Ethernet1/49` to `LEAF02`. VLAN 10 `WEB` has `vn-segment 10010` and `member vni`. VLAN 20 `DATA` does not. SVI `192.0.2.129/25`. |
+| `nxos_leaf02.txt` | `LEAF02` config only. |
+| `host_web01.txt` | `HOST-WEB` at `192.0.2.140/25`. |
+| `show_leaf01.txt` | Show only. LLDP `LEAF01` `Ethernet1/1` to `HOST-WEB` `Ethernet0`. |
+
+Default `--mode underlay` on this folder reports `devices=21 l1_links=26`,
+writes no overlay file, and the command script has no `VRF-GW:`.
+`--mode overlay` finds VXLAN EVPN: one `NET:` for VLAN 10 (`WEB`) and a
+`VRF-GW:` for `TENANT`. VLAN 20 (`DATA`) is not a `NET:`. The leaf trunk
+stays an underlay L1 link. The Phase 1e counts above describe the original
+seven-file set.

@@ -108,6 +108,8 @@ class NSDevice:
     y: Optional[float] = None      # canvas Y coordinate (None if absent)
     default_color: Optional[Tuple[int, int, int]] = None  # overrides role colour in the Attribute 'Default' cell
     port_info: Optional[Tuple[str, str, str]] = None  # (speed, duplex, media) override from real interface detail
+    attribute_prefix: str = "Routing"  # label in front of routing_attribute in Attribute-D
+    attribute_e: str = ""              # Attribute-E text (overlay handoffs); omitted when empty
 
 
 @dataclass
@@ -192,6 +194,8 @@ class NSModel:
 # canonicalised. Single-letter abbreviations use a (?=\d) lookahead so they only
 # match when an interface number actually follows.
 _IFACE_TYPE_PATTERNS = [
+    (re.compile(r"^FourHundredGigE", re.IGNORECASE), "FourHundredGigE"),
+    (re.compile(r"^FH(?=\d)", re.IGNORECASE), "FourHundredGigE"),
     (re.compile(r"^TwentyFiveGigE", re.IGNORECASE), "TwentyFiveGigE"),
     (re.compile(r"^Twe(?=\d)", re.IGNORECASE), "TwentyFiveGigE"),
     (re.compile(r"^FortyGigabitEthernet", re.IGNORECASE), "FortyGigabitEthernet"),

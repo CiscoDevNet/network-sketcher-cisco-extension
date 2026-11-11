@@ -1,0 +1,20 @@
+Building configuration...
+
+Current configuration : 420 bytes
+!
+version 15.2
+service timestamps debug datetime msec
+service timestamps log datetime msec
+no service password-encryption
+!
+hostname EDGE-RTR04
+!
+interface GigabitEthernet0/0
+ description Link to NXOS-CORE01 Ethernet1/1
+ ip address 198.51.100.10 255.255.255.252
+ no shutdown
+!
+router bgp 65099
+ neighbor 198.51.100.9 remote-as 65010
+!
+end

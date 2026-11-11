@@ -69,6 +69,15 @@ NS_PHONE = "Phone"
 NS_PC = "PC"
 
 
+def model_is_external_connector(model: str) -> bool:
+    """True when the Attribute Model text names an external connector.
+
+    Waypoint treatment uses this string. A router whose name contains
+    ``wan`` or ``cloud`` does not match.
+    """
+    return "external connector" in (model or "").lower()
+
+
 @dataclass
 class StencilMapping:
     label: str

@@ -1,0 +1,14 @@
+Building configuration...
+
+Current configuration : 280 bytes
+!
+version 15.2
+!
+hostname HOST-WEB
+!
+interface Ethernet0
+ description access toward LEAF01 Ethernet1/1
+ ip address 192.0.2.140 255.255.255.128
+ no shutdown
+!
+end

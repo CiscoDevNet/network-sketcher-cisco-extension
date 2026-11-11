@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import ipaddress
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from .ns_model import (
     NSDevice, NSL1Link, NSL2Segment, NSIPAssignment,
@@ -126,13 +126,17 @@ def cmd_add_l1_link_bulk(model: NSModel) -> Optional[str]:
     return f"add l1_link_bulk \"{payload}\""
 
 
-def cmd_rename_port_info_bulk(model: NSModel, unknown: bool = False) -> Optional[str]:
+def cmd_rename_port_info_bulk(
+    model: NSModel, unknown: Union[bool, AbstractSet[str]] = False,
+) -> Optional[str]:
     """Phase 2.5: set Speed/Duplex/Port_Type for all L1 ports of every device.
 
     Defaults: 10Gbps full 10GBASE-SR for L3Switches, 1Gbps full 1000BASE-T for
     everything else. Uses `_ALL_` per device.
 
     When ``unknown`` is True, every port is set to Unknown/Unknown/Unknown.
+    A set of device names does that only for those devices (the overlay's
+    logical devices). ``False`` leaves the underlay defaults unchanged.
     """
     if not model.devices:
         return None
@@ -151,7 +155,7 @@ def cmd_rename_port_info_bulk(model: NSModel, unknown: bool = False) -> Optional
             # `_ALL_` port_info rename against it would only ever produce a
             # harmless-but-noisy "not found" result. Skip it here instead.
             continue
-        if unknown:
+        if unknown is True or (not isinstance(unknown, bool) and d.name in unknown):
             spec = ("Unknown", "Unknown", "Unknown")
         elif getattr(d, "port_info", None):
             spec = d.port_info  # real per-device speed/duplex/media from interface detail
@@ -385,10 +389,13 @@ def cmd_rename_attribute_bulk(model: NSModel) -> str:
 
         routing_summary = (d.routing_attribute or "").strip().replace("\n", " | ")
         routing_summary = routing_summary[:120]
-        attr_d_cell = _attr_cell(f"Routing: {routing_summary}" if routing_summary else "", _COLOR_WHITE)
+        prefix = getattr(d, "attribute_prefix", "Routing") or "Routing"
+        attr_d_cell = _attr_cell(f"{prefix}: {routing_summary}" if routing_summary else "", _COLOR_WHITE)
+        attr_e = (getattr(d, "attribute_e", "") or "").strip().replace("\n", " | ")[:200]
+        attr_e_cell = f", {_attr_cell(attr_e, _COLOR_WHITE)}" if attr_e else ""
 
         rows.append(
-            f"['{name}', {default_cell}, {model_cell}, {os_cell}, {stencil_cell}, {attr_d_cell}]"
+            f"['{name}', {default_cell}, {model_cell}, {os_cell}, {stencil_cell}, {attr_d_cell}{attr_e_cell}]"
         )
 
     payload = "[" + ",".join(rows + [header]) + "]"
@@ -409,7 +416,9 @@ class CommandScript:
         return "\n".join(self.lines) + "\n"
 
 
-def build_command_script(model: NSModel, port_info_unknown: bool = False) -> CommandScript:
+def build_command_script(
+    model: NSModel, port_info_unknown: Union[bool, AbstractSet[str]] = False,
+) -> CommandScript:
     lines: List[str] = []
     counts: Dict[str, int] = {}
 

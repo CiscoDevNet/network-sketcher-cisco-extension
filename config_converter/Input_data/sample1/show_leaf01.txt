@@ -1,0 +1,5 @@
+LEAF01#show lldp neighbors
+Device ID          Local Intf        Hold-time  Capability  Port ID
+HOST-WEB           Eth1/1            120        B           Eth0
+
+Total entries displayed: 1

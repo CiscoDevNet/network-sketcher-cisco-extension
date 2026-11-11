@@ -1,0 +1,60 @@
+!Command: show running-config
+!Running configuration last done at: Wed Nov 11 09:00:00 2026
+
+version 9.3(5) Bios:version 05.33
+feature vn-segment-vlan-based
+feature nv overlay
+
+hostname LEAF01
+
+vlan 10
+  name WEB
+  vn-segment 10010
+
+vlan 20
+  name DATA
+
+vrf context TENANT
+  vni 50000
+
+interface nve1
+  no shutdown
+  source-interface loopback0
+  host-reachability protocol bgp
+  member vni 10010
+    ingress-replication protocol bgp
+  member vni 50000 associate-vrf
+
+interface loopback0
+  ip address 192.0.2.201/32
+
+interface Ethernet1/1
+  description access toward HOST-WEB
+  switchport
+  switchport mode access
+  switchport access vlan 10
+  no shutdown
+
+interface Ethernet1/49
+  description trunk toward LEAF02
+  switchport
+  switchport mode trunk
+  switchport trunk allowed vlan 10-20
+  no shutdown
+
+interface Vlan10
+  no shutdown
+  vrf member TENANT
+  ip address 192.0.2.129/25
+  fabric forwarding mode anycast-gateway
+
+interface Vlan20
+  no shutdown
+  vrf member TENANT
+  ip address 203.0.113.129/25
+
+LEAF01#show cdp neighbors
+Capability Codes: R - Router, S - Switch, I - IGMP, s - Supports-STP-Dispute
+
+Device-ID          Local Intrfce     Hldtme Capability  Platform      Port ID
+LEAF02             Eth1/49           142    R S I s     N9K-LAB       Eth1/49

@@ -99,7 +99,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -1352,6 +1352,40 @@ def _collect_routing_summary(parsed: ParsedConfig, raw_text: str) -> None:
         s = line.strip()
         if s.startswith(("ip pim rp-address", "ip nat ", "ip dhcp ")):
             parsed.routing_summary_lines.append(s)
+
+
+# ---------------------------------------------------------------------------
+# Top-level stanza split (used by the overlay reader)
+# ---------------------------------------------------------------------------
+
+_STANZA_HEAD_RE = re.compile(
+    r"^\s*(?:hostname|interface|router|vlan|vrf|ip\s+vrf|segment-routing|mpls\s+ldp|system|sdwan)\b",
+    re.IGNORECASE,
+)
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def _top_blocks(lines: List[str]) -> List[Tuple[str, List[str]]]:
+    """``(top-level line, deeper child lines)`` for every top-level stanza.
+
+    Top level is the shallowest indentation of a stanza keyword, so a config
+    that is indented as a whole still splits correctly. ``vlan`` is included
+    so ``vn-segment`` stays inside its VLAN block.
+    """
+    base = min((_indent(line) for line in lines if _STANZA_HEAD_RE.match(line)), default=0)
+    blocks: List[Tuple[str, List[str]]] = []
+    for line in lines:
+        if not line.strip() or line.strip() == "!":
+            continue
+        if _indent(line) > base:
+            if blocks:
+                blocks[-1][1].append(line)
+        else:
+            blocks.append((line.strip(), []))
+    return blocks
 
 
 # ---------------------------------------------------------------------------

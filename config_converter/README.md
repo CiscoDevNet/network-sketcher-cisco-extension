@@ -9,9 +9,10 @@ conversion time.
 
 > Validated end-to-end against the bundled `sample1/` corpus (IOS / IOS-XE /
 > NX-OS / IOS-XR / ASA) and a live Network Sketcher instance. Treat the
-> output as a starting reference — links are inferred from IPv4 subnets (and
-> IPv6 subnets on ports with no IPv4 address), not from CDP/LLDP. For parsing rules, topology inference, layout, and known
-> edge cases, see [`DESIGN.md`](DESIGN.md).
+> output as a starting reference — links come from CDP/LLDP neighbor tables
+> when those tables are in the input, and from IPv4 subnets (and IPv6 subnets
+> on ports with no IPv4 address) otherwise. For parsing rules, topology
+> inference, layout, and known edge cases, see [`DESIGN.md`](DESIGN.md).
 
 <img alt="Topology reconstructed from running-config text files — L1 view" src="https://github.com/user-attachments/assets/9af782bf-2cb0-47d4-95c6-31329ca27492" />
 
@@ -23,8 +24,8 @@ conversion time.
 
 | Item | Detail |
 |------|--------|
-| **Input** | Any readable running-config text file(s) under a directory — one device per file, multiple devices per file, or a mix; optional per-site subdirectories |
-| **Output** | `<stem>_config.txt` (Network Sketcher CLI commands, Phase 1–6) plus debug/audit artefacts |
+| **Input** | Any readable running-config text file(s) under a directory — one device per file, multiple devices per file, or a mix; optional per-site subdirectories. CDP/LLDP (`show cdp neighbors`, `show lldp neighbors`, including abbreviations) may be in the same directory: inside show-tech, in a separate file, or appended to a config |
+| **Output** | `<stem>_config.txt` (Network Sketcher CLI commands, Phase 1–6) plus debug/audit artefacts. `--mode underlay` is the default and writes only that script. `--mode overlay` and `--mode both` also write `<stem>_config_overlay.txt`, `ns_model_overlay.json`, and `overlay_report.md` |
 | **Dependencies** | Python 3.10+, **networkx** (required) — config parsing itself is stdlib-only |
 | **Platform connectivity** | None — purely local file I/O |
 | **Release** | Ver 0.5.1b |
@@ -46,12 +47,9 @@ current release (see `DESIGN.md` §4.2–§4.8 and the Phase 6 roadmap):
 
 - **No live device or API connection** — input is running-config text files only
   (no SSH, SNMP, APIC, FMC/FDM REST, or DCNM API at conversion time).
-- **No CDP/LLDP neighbour data** — links are inferred from subnet matching,
-  not from neighbour tables. Pure L2 trunk/access ports with no L3
-  address cannot be discovered on their own (IP reachability only). CDP/LLDP
-  auxiliary input is a **Phase 6** optional extension.
-- **No explicit cabling** — there is no port-to-port wiring in a running-config;
-  topology is guessed from shared subnets (plus degree-similarity / Blossom
+- **No explicit cabling in the running-config itself** — a config has no
+  port-to-port wiring. Ports that do not appear in a CDP/LLDP table are
+  still guessed from shared subnets (plus degree-similarity / Blossom
   matching for ambiguous cases).
 - **Partial config bundles** — if a peer device is missing from the input set,
   the converter invents gray `Dummy_<TYPE>_<n>` placeholder peers rather than
@@ -59,9 +57,11 @@ current release (see `DESIGN.md` §4.2–§4.8 and the Phase 6 roadmap):
 - **Advanced firewall / policy GUI objects** — Zone-Based Firewall (ZBFW),
   `zone-pair`, `class-map type inspect`, FMC/FDM threat-defense policies, and
   similar policy-layer features are not parsed (high misclassification risk).
-- **Full routing topology** — BGP/OSPF/EVPN adjacencies are not modelled; only
-  light signals (e.g. external BGP neighbour, WAN interface hints) feed stencil
-  and WAN scoring.
+- **Routing adjacencies** — BGP and OSPF neighbor relationships are not drawn.
+  Only light signals (for example an external BGP neighbour, or a WAN
+  interface hint) feed stencil and WAN scoring. VXLAN EVPN, SD-WAN, and
+  L3VPN are drawn as the configured `NET:` and `VRF-GW:` devices when
+  `--mode` is `overlay` or `both`.
 - **NAT object resolution, full ACL simulation, strict reachability proof** —
   ACL bodies are used only for conservative "closed environment" hints when the
   full ACL is present in the same file; object-groups, cross-device ACL
@@ -83,10 +83,42 @@ shorter is treated as a shared LAN segment, and `/127` stays a direct link.
 IPv6 that Network Sketcher does not accept is left out and listed in
 `config_report.md`.
 
-Because running-config bundles contain **no explicit cabling**, the topology is
-**inferred** from same-subnet IP matching (plus degree-similarity / Blossom
-matching for ambiguous shared subnets). Treat the output as a starting
-reference — always validate against LLDP/CDP, DCIM, or physical inspection.
+When the input includes CDP or LLDP neighbor output, those rows are drawn
+as L1 first. The same port is not also given a subnet-inferred cable.
+Ports with no neighbor row stay on same-subnet matching. Treat the output
+as a starting reference and still check it against DCIM or a physical
+inspection where the tables are missing or disagree.
+
+#### CDP / LLDP neighbor tables
+
+Put `show cdp neighbors` and `show lldp neighbors` in the same input folder
+as the running-configs. A table is recognised inside show-tech output, in
+its own file, or appended to a config. The command may be abbreviated
+(`sh cdp neig`, `sho cdp nei det`, `sh lld neig`). The prompt hostname
+(`SW1#`, `RP/0/RP0/CPU0:R0#`) selects the local device. A show file whose
+prompt matches no loaded device is listed in `config_report.md` and does
+not create a device.
+
+- IOS, IOS-XE, and NX-OS: CDP and LLDP.
+- IOS-XR: LLDP only. `show cdp neighbors` on IOS-XR, including `sh cdp neig`,
+  is ignored.
+- ASA: neighbor tables are ignored. ASA has no CDP/LLDP neighbor command
+  in its command reference.
+- FTD: LLDP only (7.1+). FTD is classified as ASA, and a `show lldp
+  neighbors` table is what opts it in.
+- `mgmt0` and `MgmtEth` rows are reported and not drawn as data-plane links.
+- A port ID that is only a MAC address is reported and not drawn.
+- Two or more different neighbors on the same local port insert one gray
+  `Dummy_L2_<n>` and star-connect them. The same neighbor on two local
+  ports is two cables, with no dummy switch.
+- When CDP and LLDP disagree, CDP is drawn and the LLDP row is reported.
+- A neighbor hostname that is not in the input becomes a gray `Dummy_RT_<n>`,
+  the same placeholder rule as an unmatched subnet.
+
+`config_report.md` has a Neighbor links table with the source of each row
+(CDP, LLDP, CDP+LLDP, management, MAC, ignored, or unmatched). The bundled
+`Input_data/sample1/` mixes same-file CDP, same-file LLDP, and separate
+show-only files.
 
 ---
 
@@ -96,7 +128,7 @@ reference — always validate against LLDP/CDP, DCIM, or physical inspection.
 # 1. Install dependencies (networkx is required)
 pip install -r config_converter/requirements.txt
 
-# 2. Convert the bundled reference sample (13 devices, all OS families)
+# 2. Convert the bundled reference sample (sample1: campus lab plus CDP/LLDP and EVPN)
 python -m config_converter.src.convert \
     -i config_converter/Input_data/sample1/ \
     -o config_converter/Output_data/ns_commands.txt
@@ -111,6 +143,14 @@ python -m config_converter.src.convert \
 python -m config_converter.src.convert \
     -i /path/to/your/configs/ \
     -o config_converter/Output_data/ns_commands.txt
+
+# 5. Also write the overlay (VXLAN EVPN / SD-WAN / L3VPN) when the configs have one.
+#    --mode underlay is the default and writes only the script above.
+#    --mode overlay writes only <stem>_config_overlay.txt.
+python -m config_converter.src.convert \
+    -i /path/to/your/configs/ \
+    -o config_converter/Output_data/ns_commands.txt \
+    --mode both
 ```
 
 `-c/--config` is optional. Omit it to run with built-in defaults (equivalent to
@@ -125,8 +165,17 @@ more immediate subdirectories (e.g. `site_a/` + `site_b/` under your input
 root), `site_scoping` is **auto-enabled** unless you pass `-c` with an
 explicit `site_scoping` entry. No separate scenario config file is needed.
 
-Then load the resulting `*_config.txt` into Network Sketcher (app or MCP
-`run_commands`) to render the diagram.
+`--mode overlay` and `--mode both` read the same files. The overlay follows
+the underlay's L1 links and areas, including a link that came from a subnet
+or from CDP/LLDP. It does not invent a second cabling rule. A directory
+with no EVPN, SD-WAN, or L3VPN stanza still produces a script, and that
+script is the underlay drawing. `--overlay evpn` (or `sdwan`, `l3vpn`) draws
+only that type. `Input_data/sample1/` contains that EVPN leaf pair
+(`LEAF01`, `LEAF02`, `HOST-WEB`): VLAN 10 is an L2VNI and VLAN 20 is not.
+
+Then load the resulting `*_config.txt` (and `*_config_overlay.txt` when you
+asked for one) into Network Sketcher (app or MCP `run_commands`) to render
+the diagram.
 
 ---
 
@@ -141,6 +190,9 @@ Written to the same directory as `--out`:
 | `config_inventory.csv` | Device → stencil mapping with `confidence` and `reason` (audit) |
 | `config_report.md` | Counts, inferred links/devices, WAN/closed verdicts, skip notes |
 | `config_excluded_links.csv` | Cross-site RFC1918 collisions excluded from the diagram (`site_scoping`) |
+| `<stem>_config_overlay.txt` | Overlay CLI commands. Written only for `--mode overlay` and `--mode both` |
+| `ns_model_overlay.json` | Overlay topology model (debug). Same modes |
+| `overlay_report.md` | Overlay types found, and how they follow the underlay. Same modes |
 
 Every inferred device uses the naming convention `Dummy_<TC>_<n>` (e.g.
 `Dummy_L2_1`, `Dummy_RT_2`, `Dummy_CL_1`) with inferred ports `Dummy 0`,
@@ -164,10 +216,10 @@ See `DESIGN.md` sections 4.4.1 and 4.7.2.
 ## Bundled sample data
 
 The repository ships one reference input set under **`Input_data/sample1/`** —
-seven files covering **13 synthetic devices** across IOS, IOS-XE, NX-OS, IOS-XR,
-and ASA(FTD/FDM) (RFC 5737 / RFC 1918 documentation addresses). See
-`Input_data/sample1/README.md` for the per-file breakdown and the expected
-conversion counts.
+the original seven running-configs plus CDP/LLDP show text and one VXLAN EVPN
+leaf pair (RFC 5737 / RFC 1918 documentation addresses). See
+`Input_data/sample1/README.md` for the per-file breakdown. Default underlay
+conversion of that folder reports `devices=21 l1_links=26`.
 
 `Input_data/` is the root folder for your own exports: add additional sample
 subdirectories (e.g. `Input_data/site_a/`, `Input_data/production/`) or point
@@ -179,7 +231,9 @@ subdirectories (e.g. `Input_data/site_a/`, `Input_data/production/`) or point
 ## Device color conventions
 
 The generated `rename attribute_bulk` command colour-codes the **Default**
-column in the Network Sketcher Device Table (shared palette across this repo):
+column in the Network Sketcher Device Table. The first four colours are the
+shared palette across this repo. Light purple is this converter's overlay
+colour.
 
 | Colour | RGB | Meaning |
 |--------|-----|---------|
@@ -187,6 +241,7 @@ column in the Network Sketcher Device Table (shared palette across this repo):
 | 🟥 Light red | `[255, 204, 204]` | **Server-role endpoint** |
 | 🟨 Light yellow | `[255, 255, 204]` | **Client endpoint** — PC / phone |
 | ⬜ Light gray | `[200, 200, 200]` | **Inferred / synthesised** — placeholder peer, WAN cloud, or connectivity invented by the converter |
+| 🟪 Light purple | `[221, 204, 255]` | **Overlay logical object** — `NET:` and `VRF-GW:` drawn by `--mode overlay` or `both` |
 
 Always read `config_report.md` before trusting a diagram — every gray element
 and ambiguous match is listed with reasoning.
@@ -234,7 +289,7 @@ config_converter/
 ├── requirements.txt
 ├── config_converter_to_ns_config.json (sole configuration file)
 ├── Input_data/                        (input root; bundled sample in sample1/)
-│   └── sample1/                       (Phase-1 reference — 7 files / 13 devices)
+│   └── sample1/                       (reference lab, neighbor show files, EVPN leaves)
 ├── Output_data/                       (default output; gitignored)
 └── src/                               (entry point: convert.py)
 ```
@@ -253,6 +308,20 @@ these automatically:
 ---
 
 ## Changelog
+
+### CDP / LLDP neighbors and selectable overlay
+
+- **CDP/LLDP neighbor tables are drawn as L1** when they are in the input
+  (same file, a separate show file, or show-tech). A port with no neighbor
+  row stays on subnet inference. IOS-XR CDP and ASA neighbor tables are not
+  read.
+- **`--mode underlay|overlay|both`**. `underlay` is the default and writes
+  only `<stem>_config.txt`. `overlay` and `both` also write the VXLAN EVPN /
+  SD-WAN / L3VPN script when those stanzas are present. The overlay follows
+  the underlay L1, including links that came from CDP/LLDP.
+- **`Input_data/sample1/`** holds the campus configs, mixed CDP/LLDP show
+  text, and one EVPN leaf pair. Default underlay conversion of that folder
+  reports `devices=21 l1_links=26`.
 
 ### Untagged (native) VLAN notation
 

@@ -64,3 +64,9 @@ line vty 0 4
  login
 !
 end
+
+ACCESS-SW01#show lldp neighbors
+Device ID          Local Intf        Hold-time  Capability  Port ID
+DIST-SW01          Gi0/1             120        B           Gi0/2
+
+Total entries displayed: 1
