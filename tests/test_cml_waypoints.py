@@ -1,7 +1,7 @@
 # Copyright 2026 Cisco Systems, Inc. and its affiliates
 # SPDX-License-Identifier: Apache-2.0
 
-"""Only an Attribute Model containing External Connector is a waypoint."""
+"""An External Connector is a normal router, not a waypoint."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def _node(label: str, node_definition: str, x: int) -> dict:
 
 
 class ExternalConnectorWaypointTests(unittest.TestCase):
-    def test_model_substring_is_the_only_waypoint_rule(self):
+    def test_external_connector_is_a_device_not_a_waypoint(self):
         self.assertTrue(model_is_external_connector(
             "External Connector (Bridge to host)"))
         self.assertFalse(model_is_external_connector("IOSv (Cisco IOS Router)"))
@@ -46,14 +46,15 @@ class ExternalConnectorWaypointTests(unittest.TestCase):
             os="IOS", confidence=1.0, reason="test", tags=[],
         )
         model, _stats = build_ns_model(nodes, [], stencils, {})
-        self.assertTrue(model.devices["inet"].area.endswith("_wp_"))
-        self.assertTrue(model.devices["alias"].area.endswith("_wp_"))
-        self.assertFalse(model.devices["wan-rtr"].area.endswith("_wp_"))
-        self.assertFalse(model.devices["sw1"].area.endswith("_wp_"))
+        for name in ("inet", "alias", "wan-rtr", "sw1"):
+            self.assertFalse(model.devices[name].area.endswith("_wp_"))
+        self.assertEqual(model.devices["inet"].area, "default")
+        self.assertEqual(model.devices["wan-rtr"].area, "wan-isn")
 
         script = build_command_script(model).text()
-        self.assertIn("['inet', \\\"['WayPoint'", script)
-        self.assertIn("['alias', \\\"['WayPoint'", script)
+        self.assertIn("['inet', \\\"['DEVICE'", script)
+        self.assertIn("['alias', \\\"['DEVICE'", script)
         self.assertIn("['wan-rtr', \\\"['DEVICE'", script)
         self.assertIn("['sw1', \\\"['DEVICE'", script)
-        self.assertNotIn("wan-isn_wp_", script)
+        self.assertNotIn("WayPoint", script)
+        self.assertNotIn("_wp_", script)

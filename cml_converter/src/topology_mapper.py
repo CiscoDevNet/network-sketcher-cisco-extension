@@ -40,10 +40,9 @@ Crossing avoidance (RULE 0.5 — horizontal ordering within each tier):
 Area policy (RULE 3):
   - Group nodes by shared CML "site" tag (e.g. site1, site2, wan-isn).
   - If a node has multiple site-like tags, prefer the most-specific one (`site*`).
-  - Only a node whose Attribute Model contains "External Connector" is a
-    waypoint. It is placed in a `*_wp_` area. Every other node, including a
-    router whose label contains wan / internet / cloud, stays a normal device
-    in a normal area.
+  - An External Connector is a normal router in the same area as the devices
+    it links to. A router whose label contains wan / internet / cloud is a
+    normal device too. Overlay VPN / VRF clouds are the only `*_wp_` areas.
   - Nodes with no usable tag fall into the catch-all area `default`.
 """
 from __future__ import annotations
@@ -59,7 +58,7 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .stencil_mapper import (
     NS_AP, NS_FIREWALL, NS_L3SWITCH, NS_PC, NS_ROUTER,
-    NS_SERVER, NS_SWITCH, NS_WLC, StencilMapping, model_is_external_connector,
+    NS_SERVER, NS_SWITCH, NS_WLC, StencilMapping,
 )
 from .untag import apply_untag_consistency, vlan_segments
 
@@ -375,13 +374,6 @@ SITE_TAG_RE = re.compile(r"^(site\d+|wan-?isn|wan|core|dc\d+|pod\d+|hq|branch\d+
 ENDPOINT_NDEF = {"alpine", "ubuntu", "centos", "tiny-linux", "server", "desktop",
                   "win-desktop", "win-server", "wireless-client"}
 
-# NS's native WayPoint colour (light blue), used for an OBSERVED WayPoint: an
-# 'external_connector' is a real node the user placed in the CML lab (it has
-# its own label, like any other node) — it is just a bridge to the host
-# network rather than a simulated device, so it is observed, not inferred.
-_OBSERVED_WAYPOINT = (220, 230, 242)
-
-
 def _pick_area(node: Dict[str, Any]) -> str:
     """Choose an area name from a CML node's tags / label.
 
@@ -415,8 +407,6 @@ def _pick_row(node: Dict[str, Any], stencil: StencilMapping) -> int:
     nd = (node.get("node_definition") or "").lower()
     label = (node.get("label", "") or "").lower()
 
-    if model_is_external_connector(stencil.model):
-        return 0
     if any(t in tags for t in ["bgw", "border", "edge"]) or "bgw" in label or "border" in label:
         return 1
     if stencil.stencil_type == NS_FIREWALL:
@@ -451,7 +441,6 @@ def assign_areas_and_rows(
         area = _pick_area(n)
         row = _pick_row(n, st)
         is_endpoint = st.stencil_type in {NS_SERVER, NS_PC} or (n.get("node_definition") or "") in ENDPOINT_NDEF
-        is_waypoint = model_is_external_connector(st.model)
         devices[label] = NSDevice(
             name=label,
             area=area,
@@ -460,7 +449,6 @@ def assign_areas_and_rows(
             is_endpoint=is_endpoint,
             x=_coerce_coord(n.get("x")),
             y=_coerce_coord(n.get("y")),
-            default_color=_OBSERVED_WAYPOINT if is_waypoint else None,
         )
     return devices
 
@@ -477,45 +465,23 @@ def _coerce_coord(value: Any) -> Optional[float]:
         return None
 
 
-def _separate_external_connectors(devices: Dict[str, NSDevice]) -> None:
-    """Move External Connectors out of an area they share with ordinary devices.
-
-    A waypoint has to live in a ``*_wp_`` area, and a normal device must not.
-    When both share a CML area, the connectors move to ``<area>-ext``, which
-    ``build_area_layout`` then renders as ``<area>-ext_wp_``.
-    """
-    by_area: Dict[str, List[NSDevice]] = defaultdict(list)
-    for device in devices.values():
-        by_area[device.area].append(device)
-    for area, members in by_area.items():
-        connectors = [d for d in members if model_is_external_connector(d.stencil.model)]
-        if not connectors or len(connectors) == len(members):
-            continue
-        for device in connectors:
-            device.area = f"{area}-ext"
-
-
 def _coalesce_directly_linked_areas(
     devices: Dict[str, NSDevice],
     l1_links: List[NSL1Link],
 ) -> int:
-    """Merge non-waypoint areas that are joined by a direct device-to-device
-    L1 link, in place, to satisfy RULE 3.
+    """Merge areas joined by a device-to-device L1 link, in place.
 
     NS forbids a direct L1 link between two devices that live in different
-    *non-waypoint* areas ("Device-to-Device (different areas) | No | Must use
-    Waypoint"). The only waypoint is a node whose Attribute Model contains
-    "External Connector". A link that touches one of those is left untouched.
-    A link between two ordinary devices in different areas is an over-eager
-    area split (e.g. a host labelled ``h1`` guessed into ``site1`` while its
-    access switch stayed in ``default``). Since the cable proves they share a
-    physical segment, the RULE-3-correct fix is to put them in the same area.
+    non-waypoint areas. An External Connector is a normal device, so a cable
+    that touches one is merged like any other. A link between two devices in
+    different areas is an over-eager area split (e.g. a host labelled ``h1``
+    guessed into ``site1`` while its access switch stayed in ``default``).
+    The cable proves they share a physical segment, so they go in one area.
 
-    Implementation: union-find over every direct device-to-device link whose
-    endpoints are both in non-waypoint areas; each connected component that
-    spans more than one non-waypoint area is reassigned to a single canonical
-    area (the most populated one, tie-broken by ``_area_sort_key``). Devices in
-    waypoint areas are never moved. Returns the number of devices reassigned.
+    Implementation: union-find over every device-to-device link. Each
+    component that spans more than one area is reassigned to a single
+    canonical area (the most populated one, tie-broken by
+    ``_area_sort_key``). Returns the number of devices reassigned.
     """
     parent: Dict[str, str] = {n: n for n in devices}
 
@@ -532,12 +498,9 @@ def _coalesce_directly_linked_areas(
         if ra != rb:
             parent[ra] = rb
 
-    def is_wp(name: str) -> bool:
-        return model_is_external_connector(devices[name].stencil.model)
-
     for lk in l1_links:
         a, b = lk.a_device, lk.b_device
-        if a in devices and b in devices and a != b and not is_wp(a) and not is_wp(b):
+        if a in devices and b in devices and a != b:
             union(a, b)
 
     components: Dict[str, List[str]] = defaultdict(list)
@@ -546,17 +509,17 @@ def _coalesce_directly_linked_areas(
 
     reassigned = 0
     for members in components.values():
-        non_wp_areas = [devices[n].area for n in members if not is_wp(n)]
-        if len(set(non_wp_areas)) <= 1:
+        areas = [devices[n].area for n in members]
+        if len(set(areas)) <= 1:
             continue
         counts: Dict[str, int] = defaultdict(int)
-        for a in non_wp_areas:
+        for a in areas:
             counts[a] += 1
         canonical = sorted(
-            set(non_wp_areas), key=lambda a: (-counts[a], _area_sort_key(a)),
+            set(areas), key=lambda a: (-counts[a], _area_sort_key(a)),
         )[0]
         for n in members:
-            if not is_wp(n) and devices[n].area != canonical:
+            if devices[n].area != canonical:
                 devices[n].area = canonical
                 reassigned += 1
     return reassigned
@@ -607,30 +570,15 @@ def build_area_layout(
             left-right sequence inside each row for L1 crossing avoidance
             (RULE 0.5) via ``_place_columns``. When ``l1_links`` is omitted the
             rows fall back to a stable name sort.
-      - An area becomes ``*_wp_`` only when every device in it is an External
-        Connector. A wan-labelled router stays in a normal area.
+      - An External Connector stays in its lab area. ``*_wp_`` names, when
+        present, belong to overlay VPN / VRF clouds, not to connectors.
     """
-    _separate_external_connectors(devices)
     by_area: Dict[str, List[NSDevice]] = {}
     for d in devices.values():
         by_area.setdefault(d.area, []).append(d)
 
     ordered_areas: List[str] = sorted(by_area.keys(), key=_area_sort_key)
-    # Only an area made entirely of External Connectors is a waypoint area.
-    rendered_areas: List[str] = []
-    name_map: Dict[str, str] = {}
-    for a in ordered_areas:
-        members = by_area[a]
-        if members and all(model_is_external_connector(d.stencil.model) for d in members):
-            rendered = a if a.endswith("_wp_") else f"{a}_wp_"
-        else:
-            rendered = a
-        rendered_areas.append(rendered)
-        name_map[a] = rendered
-
-    # Re-apply area names back to devices.
-    for d in devices.values():
-        d.area = name_map.get(d.area, d.area)
+    rendered_areas: List[str] = list(ordered_areas)
 
     # Build an undirected device adjacency from the L1 links so the placement
     # step can pull connected devices into adjacent grid columns (RULE 0.5).
@@ -642,7 +590,7 @@ def build_area_layout(
 
     area_to_grid: Dict[str, List[List[str]]] = {}
     for orig_area, devs in by_area.items():
-        rendered = name_map[orig_area]
+        rendered = orig_area
         grid: Optional[List[List[str]]] = None
         # Coordinate-preserving placement (inherit the CML canvas layout).
         # `auto` and `coordinate` both try coordinates first; a missing-coord

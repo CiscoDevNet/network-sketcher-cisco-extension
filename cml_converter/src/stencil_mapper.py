@@ -62,7 +62,7 @@ NODE_DEF_TABLE: Dict[str, tuple] = {
     "wireless-ap": (NS_AP, "Wireless Access Point", "IOS-XE"),
     "wireless-client": (NS_PC, "Wireless Client", "Client"),
     "unmanaged_switch": (NS_SWITCH, "Unmanaged Switch", "Linux"),
-    "external_connector": (NS_CLOUD, "External Connector (Bridge to host)", ""),
+    "external_connector": (NS_ROUTER, "External Connector (Bridge to host)", ""),
     "alpine": (NS_SERVER, "Alpine Linux Host", "Linux"),
     "ubuntu": (NS_SERVER, "Ubuntu Linux Host", "Linux"),
     "centos": (NS_SERVER, "CentOS Linux Host", "Linux"),
@@ -79,9 +79,10 @@ NODE_DEF_TABLE: Dict[str, tuple] = {
 def model_is_external_connector(model: str) -> bool:
     """True when the Attribute Model text names a CML External Connector.
 
-    Waypoint treatment is decided from this string, not from the CML
-    node_definition. ``External Connector (Bridge to host)`` matches;
-    a router whose label merely contains ``wan`` or ``cloud`` does not.
+    The node stays a normal router in its lab area. Overlay drawing skips it
+    so the physical bridge is not absorbed into a VPN or VRF cloud.
+    ``External Connector (Bridge to host)`` matches; a router whose label
+    merely contains ``wan`` or ``cloud`` does not.
     """
     return "external connector" in (model or "").lower()
 

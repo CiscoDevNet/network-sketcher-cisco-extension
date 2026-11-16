@@ -851,8 +851,8 @@ class MixedUnderlayTests(unittest.TestCase):
         self.assertEqual(_ips(m)[("pe-be", "GigabitEthernet 0/0/0/0")], ["10.0.13.1/30"])
         self.assertEqual(_ips(m)[("p1", "GigabitEthernet 0/0/0/0")], ["10.0.13.2/30"])
         self.assertEqual(_ips(m)[("p1", "Loopback 0")], ["10.255.255.12/32"])
-        # The External Connector keeps its underlay waypoint area and link.
-        self.assertEqual(d["ext"]["area"], "l3lab-ext_wp_")
+        # The External Connector stays in the lab area and keeps its link.
+        self.assertEqual(d["ext"]["area"], "l3lab")
         self.assertIsNotNone(_linked(m, "ce-d0", "ext"))
         self.assertIn("p1 [l3lab]", run.report)
 
@@ -867,7 +867,7 @@ class MixedUnderlayTests(unittest.TestCase):
         self.assertEqual(_ips(m)[("r1", "GigabitEthernet 0/0")], ["192.0.2.21/30"])
         self.assertIn("Labs with no overlay, copied from the underlay: plainlab.", run.report)
         # Port info is the underlay's for underlay devices, Unknown for the overlay ones.
-        self.assertIn("[['r1','r2'],'_ALL_',['1Gbps','Full','1000BASE-T']]", run.script.replace("'p1',", ""))
+        self.assertIn("[['ext','r1','r2'],'_ALL_',['1Gbps','Full','1000BASE-T']]", run.script.replace("'p1',", ""))
         self.assertIn("'pe-be'],'_ALL_',['Unknown','Unknown','Unknown']", run.script)
         # Labs sit side by side as in the underlay, the WAN waypoint row above.
         self.assertEqual(m["area_layout"][0], ["l3lab-wan_wp_"])

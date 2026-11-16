@@ -92,7 +92,7 @@ class LabAreaTests(unittest.TestCase):
         self.assertEqual(nodes[0]["_ns_area"], "site_east")
         self.assertEqual(_areas(nodes)["r1"], "site_east")
 
-    def test_external_connector_stays_a_waypoint_inside_its_lab(self):
+    def test_external_connector_stays_in_its_lab(self):
         nodes, _links = merge_labs([{
             "lab_title": "aarnet_au",
             "nodes": [
@@ -103,8 +103,7 @@ class LabAreaTests(unittest.TestCase):
         }])
         areas = _areas(nodes)
         self.assertEqual(areas["r1"], "aarnet_au")
-        self.assertTrue(areas["inet"].startswith("aarnet_au-ext"))
-        self.assertTrue(areas["inet"].endswith("_wp_"))
+        self.assertEqual(areas["inet"], "aarnet_au")
 
 
     def test_case_only_names_in_one_lab_stay_distinct(self):
@@ -204,6 +203,8 @@ class AreaRowTests(unittest.TestCase):
             n["label"]: map_one(n["label"], n["node_definition"]) for n in nodes
         }
         model, _stats = build_ns_model(nodes, [], stencils, {})
+        self.assertEqual(model.devices["inet-a"].area, "lab-a")
+        self.assertEqual(model.devices["inet-b"].area, "lab-b")
         self._no_adjacent_waypoints(model.areas)
 
 

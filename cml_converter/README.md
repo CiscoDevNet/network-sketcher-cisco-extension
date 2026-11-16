@@ -144,11 +144,11 @@ an overlay; the rest stays as in the underlay:
   host stays on the row under the switch it is cabled to. `VRF-GW` and `NET`
   are inserted on the rows just above the hosts they serve.
 - A lab with no overlay is copied from the underlay: its areas, device grid,
-  links, L2 / L3, port-channels and External Connector waypoint areas.
+  links, L2 / L3 and port-channels. An External Connector is an ordinary
+  device in the lab area.
 - Labs are arranged as in the underlay; an overlay lab takes the place of its
-  underlay area, with its WAN waypoint row above. Areas are joined the way the
-  underlay joins them (through External Connector waypoints only); a link that
-  would join two areas directly, such as a cEdge transport port to a transport
+  underlay area, with its WAN waypoint row above. A link that would join two
+  non-waypoint areas directly, such as a cEdge transport port to a transport
   switch in the lab area, is not drawn and is listed in `overlay_report.md`.
 - Port Speed / Duplex / Type are `Unknown` on the overlay devices and the
   underlay values on the devices drawn as in the underlay.
@@ -199,7 +199,7 @@ The JSON is `{"labs":[{"lab_title","nodes","links"}, ...]}`. `convert` keeps
 **one lab in one area**. The area name is the lab title; `/`, `\`, and `'`
 become `_`, and spaces stay. Tags and label heuristics that split a single
 YAML export (for example `site1`) are not applied to a fetched lab. An
-External Connector is still placed in `<lab>-ext` and drawn as a waypoint.
+External Connector stays in that lab area and is drawn as a normal router.
 A device label that Network Sketcher would treat as the same name is
 prefixed with its area. That includes the same spelling in two labs and
 names that differ only by case inside one lab (`External` and `external`).
@@ -258,7 +258,12 @@ The two WayPoint colours separate **observed** WayPoints (blue, backed by a real
 
 Two further fixed cell colours appear in every device row (set by the shared `ns_command_builder`, not role-based): the **Model** column is pink `[255, 183, 219]` and the **OS** column is light blue `[200, 230, 255]`.
 
-**In cml_converter:** a node is a Waypoint only when its Attribute **Model** contains `External Connector` (the CML `external_connector` bridge to the host network). It renders **light blue**. Every other node is a normal device, including a router or switch whose name contains wan, internet, or cloud. Network gear (Router / L3Switch / Switch / Firewall / WLC / AP) is **green**, servers are **red**, and PC / Phone endpoints are **yellow**.
+**In cml_converter:** an External Connector (`external_connector`, the bridge
+to the host network) is a normal router. It stays in the lab area, uses the
+green network-gear colour, and the attribute token is `DEVICE`. A router or
+switch whose name contains wan, internet, or cloud is a normal device too.
+Servers are **red**, and PC / Phone endpoints are **yellow**. Overlay VPN /
+VRF clouds remain light-blue `WayPoint`s in a `*_wp_` area.
 
 **In the overlay script:** the VPN / VRF clouds, the VRF-GWs, the NETs and the SD-WAN Edges / L3VPN PEs are **light purple** `[221, 204, 255]` (overlay), as in `nd_converter` and `sdwan_converter`. A `LAN:<edge>` dummy switch is **light gray**. CEs, LAN switches and hosts keep their role colour.
 

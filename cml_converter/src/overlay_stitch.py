@@ -692,8 +692,8 @@ def _add_underlay(
 ) -> Dict[str, str]:
     """Draw everything the overlay did not, as in the underlay.
 
-    In an overlay lab, a device the overlay left out joins its overlay area
-    (an External Connector keeps its underlay waypoint area). An EVPN VTEP is
+    In an overlay lab, a device the overlay left out joins its overlay area,
+    including an External Connector. An EVPN VTEP is
     drawn only for links the overlay does not represent; its L2VNI access
     ports and VRF ports stay on the NET and the VRF-GW. A device the stitch
     already placed keeps the underlay ports the overlay did not write. A lab
@@ -755,7 +755,7 @@ def _add_underlay(
                     copier.copy_port(label, port, skip_subifs=absorbed.get(label, set()))
                 mixed_areas.add(area)
                 continue
-            if ud.area.endswith("_wp_") or model_is_external_connector(ud.stencil.model):
+            if ud.area.endswith("_wp_"):
                 copier.copy_device(label, ud.area, lab, grid_row.get(label, 0))
             else:
                 r = grid_row.get(label, 0)
