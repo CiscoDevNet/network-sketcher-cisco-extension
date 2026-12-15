@@ -375,6 +375,16 @@ CORE2     Gi0/1         120    R          ISR       Gi0/2
         )
         self.assertTrue(any("not drawn" in detail and "mgmt" in detail for _src, detail in report.neighbor_rows))
         self.assertTrue(any("IOS-XR CDP" in detail for _src, detail in report.neighbor_rows))
+        # Issue 7: the EVPN leaf SVIs stay virtual ports, not L1 endpoints.
+        svi_ports = {(vp.device, vp.port) for vp in model.virtual_ports}
+        for leaf in ("LEAF01", "LEAF02"):
+            for port in ("Vlan 10", "Vlan 20"):
+                self.assertIn((leaf, port), svi_ports)
+        self.assertFalse(any(
+            link.a_device.startswith("LEAF") and link.a_port.startswith("Vlan")
+            or link.b_device.startswith("LEAF") and link.b_port.startswith("Vlan")
+            for link in model.l1_links
+        ))
 
     def test_converter_writes_neighbor_section(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -386,6 +396,117 @@ CORE2     Gi0/1         120    R          ISR       Gi0/2
         self.assertIn("Ethernet 1/1", report)
         self.assertIn("IOS-XR CDP", report)
         self.assertNotIn("bgl18", report)
+
+
+_DETAIL = """
+{host}#show cdp neighbors detail
+-------------------------
+Device ID: {peer}
+Entry address(es):
+Platform: cisco WS-C3850-24T,  Capabilities: Switch IGMP
+Interface: {local},  Port ID (outgoing port): {remote}
+Holdtime : 150 sec
+-------------------------
+Device ID: {peer}
+Entry address(es):
+Platform: cisco WS-C3850-24T,  Capabilities: Switch IGMP
+Interface: {local2},  Port ID (outgoing port): {remote2}
+Holdtime : 150 sec
+"""
+
+
+class DetailCommaTests(unittest.TestCase):
+    """Issue 6: ``Interface: Te1/0/1,`` keeps no comma and links are not doubled."""
+
+    def test_trailing_comma_is_not_part_of_the_interface(self):
+        text = _DETAIL.format(
+            host="SW1", peer="SW2",
+            local="TenGigabitEthernet1/0/1", remote="TenGigabitEthernet1/0/1",
+            local2="TenGigabitEthernet1/0/2", remote2="TenGigabitEthernet1/0/2",
+        )
+        entries, _notes = extract_neighbor_entries(text, "sw1")
+        self.assertEqual(len(entries), 2)
+        for entry in entries:
+            self.assertFalse(entry.local_port.endswith(","))
+            self.assertFalse(entry.remote_port.endswith(","))
+
+    def test_both_directions_give_one_link_per_cable(self):
+        def config(host: str, peer: str) -> str:
+            return (
+                f"hostname {host}\n"
+                "interface TenGigabitEthernet1/0/1\n"
+                "interface TenGigabitEthernet1/0/2\n"
+                + _DETAIL.format(
+                    host=host, peer=peer,
+                    local="TenGigabitEthernet1/0/1", remote="TenGigabitEthernet1/0/1",
+                    local2="TenGigabitEthernet1/0/2", remote2="TenGigabitEthernet1/0/2",
+                )
+            )
+
+        model, report, _parsed = _build({"sw1": config("SW1", "SW2"), "sw2": config("SW2", "SW1")})
+        self.assertEqual(len(model.l1_links), 2)
+        for link in model.l1_links:
+            self.assertFalse(link.a_port.endswith(","))
+            self.assertFalse(link.b_port.endswith(","))
+        self.assertEqual(report.neighbor_l1_links, 2)
+
+
+def _svi_lab(with_cdp: bool) -> dict:
+    """Three switches whose Vlan10 SVIs share one subnet (Issue 7)."""
+    layout = {
+        "CORE1": ("198.51.100.1", [("CORE2", "GigabitEthernet0/1", "GigabitEthernet0/1"),
+                                   ("ACC1", "GigabitEthernet0/2", "GigabitEthernet0/1")]),
+        "CORE2": ("198.51.100.2", [("CORE1", "GigabitEthernet0/1", "GigabitEthernet0/1"),
+                                   ("ACC1", "GigabitEthernet0/2", "GigabitEthernet0/2")]),
+        "ACC1": ("198.51.100.3", [("CORE1", "GigabitEthernet0/1", "GigabitEthernet0/2"),
+                                  ("CORE2", "GigabitEthernet0/2", "GigabitEthernet0/2")]),
+    }
+    texts = {}
+    for host, (ip, rows) in layout.items():
+        text = (
+            f"hostname {host}\nvlan 10\n"
+            f"interface Vlan10\n ip address {ip} 255.255.255.0\n"
+            "interface GigabitEthernet0/1\n switchport mode trunk\n"
+            "interface GigabitEthernet0/2\n switchport mode trunk\n"
+        )
+        if with_cdp:
+            text += (
+                f"{host}#show cdp neighbors\n"
+                "Device-ID        Local Intrfce  Holdtme  Capability  Platform   Port ID\n"
+            )
+            for peer, local, remote in rows:
+                text += f"{peer}  {local}  150  R S I  WS-C3850  {remote}\n"
+        texts[host.lower()] = text
+    return texts
+
+
+class CoveredSviTests(unittest.TestCase):
+    """Issue 7: SVIs of CDP/LLDP-covered devices stay virtual ports."""
+
+    def test_svis_are_virtual_ports_when_neighbor_data_covers_the_devices(self):
+        model, report, _parsed = _build(_svi_lab(True))
+        self.assertFalse(any(
+            "Vlan" in port for link in model.l1_links for port in (link.a_port, link.b_port)
+        ))
+        self.assertFalse(any(name.startswith("Dummy_") for name in model.devices))
+        self.assertEqual(
+            {(vp.device, vp.port) for vp in model.virtual_ports},
+            {("CORE1", "Vlan 10"), ("CORE2", "Vlan 10"), ("ACC1", "Vlan 10")},
+        )
+        self.assertEqual(
+            {(ip.device, ip.port) for ip in model.ip_assignments if ip.port == "Vlan 10"},
+            {("CORE1", "Vlan 10"), ("CORE2", "Vlan 10"), ("ACC1", "Vlan 10")},
+        )
+        self.assertTrue(any(src == "SVI" for src, _detail in report.neighbor_rows))
+        self.assertTrue(any("kept as a virtual port" in detail for _src, detail in report.neighbor_rows))
+
+    def test_without_neighbor_data_svis_still_match_by_subnet(self):
+        model, report, _parsed = _build(_svi_lab(False))
+        self.assertTrue(any(
+            "Vlan" in port for link in model.l1_links for port in (link.a_port, link.b_port)
+        ))
+        self.assertEqual(report.neighbor_l1_links, 0)
+        self.assertFalse(any(src == "SVI" for src, _detail in report.neighbor_rows))
 
 
 if __name__ == "__main__":

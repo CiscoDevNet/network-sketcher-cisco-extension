@@ -52,8 +52,8 @@ _TOTAL = re.compile(r"(?i)total entries")
 _DEVICE_ID_LABEL = re.compile(r"(?i)^Device[-\s]ID:\s*(.+?)\s*$")
 _SYSTEM_NAME = re.compile(r"(?i)^System Name:\s*(.+?)\s*$")
 _INTERFACE_LABEL = re.compile(
-    r"(?i)^Interface:\s*(?P<local>\S+).*?"
-    r"Port ID(?:\s*\([^)]*\))?\s*:\s*(?P<remote>\S+)"
+    r"(?i)^Interface:\s*(?P<local>[^\s,]+).*?"
+    r"Port ID(?:\s*\([^)]*\))?\s*:\s*(?P<remote>[^\s,]+)"
 )
 _IFACE = re.compile(
     r"(?i)(?<![A-Za-z0-9])("
@@ -288,13 +288,13 @@ def _parse_detail(
             remote_port = both.group("remote")
             flush()
             continue
-        local_only = re.match(r"(?i)^(?:Interface|Local Intf):\s*(\S+)", line)
+        local_only = re.match(r"(?i)^(?:Interface|Local Intf):\s*([^\s,]+)", line)
         if local_only:
             if local_port or remote_port:
                 flush()
             local_port = local_only.group(1)
             continue
-        port_only = re.match(r"(?i)^Port id(?:\s*\([^)]*\))?\s*:\s*(\S+)", line)
+        port_only = re.match(r"(?i)^Port id(?:\s*\([^)]*\))?\s*:\s*([^\s,]+)", line)
         if port_only:
             remote_port = port_only.group(1)
             if local_port:

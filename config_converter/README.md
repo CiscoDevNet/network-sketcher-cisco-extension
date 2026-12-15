@@ -114,6 +114,12 @@ not create a device.
 - When CDP and LLDP disagree, CDP is drawn and the LLDP row is reported.
 - A neighbor hostname that is not in the input becomes a gray `Dummy_RT_<n>`,
   the same placeholder rule as an unmatched subnet.
+- When both ends of a cable have a neighbor table, the cable is drawn once.
+- A device that a neighbor table describes (its own table, or named in
+  another device's table) keeps its SVIs as virtual ports with their IPs.
+  They are not matched by subnet as L1 endpoints, so no `Dummy_L2_<n>` or
+  SVI-to-SVI "cable" appears. SVIs of a device with no neighbor data still
+  use same-subnet matching.
 
 `config_report.md` has a Neighbor links table with the source of each row
 (CDP, LLDP, CDP+LLDP, management, MAC, ignored, or unmatched). The bundled
@@ -219,7 +225,7 @@ The repository ships one reference input set under **`Input_data/sample1/`** —
 the original seven running-configs plus CDP/LLDP show text and one VXLAN EVPN
 leaf pair (RFC 5737 / RFC 1918 documentation addresses). See
 `Input_data/sample1/README.md` for the per-file breakdown. Default underlay
-conversion of that folder reports `devices=21 l1_links=26`.
+conversion of that folder reports `devices=20 l1_links=22`.
 
 `Input_data/` is the root folder for your own exports: add additional sample
 subdirectories (e.g. `Input_data/site_a/`, `Input_data/production/`) or point
@@ -321,7 +327,12 @@ these automatically:
   the underlay L1, including links that came from CDP/LLDP.
 - **`Input_data/sample1/`** holds the campus configs, mixed CDP/LLDP show
   text, and one EVPN leaf pair. Default underlay conversion of that folder
-  reports `devices=21 l1_links=26`.
+  reports `devices=20 l1_links=22`.
+- **Fix: CDP detail interface names** no longer keep the trailing comma of
+  `Interface: TenGigabitEthernet1/0/1,`, and a cable that both ends list is
+  drawn once (Issue #6).
+- **Fix: SVIs of CDP/LLDP-covered devices** stay virtual ports with their IPs
+  instead of becoming L1 endpoints with `Dummy_L2_<n>` switches (Issue #7).
 
 ### Untagged (native) VLAN notation
 

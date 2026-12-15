@@ -100,8 +100,10 @@ or the campus `10.10.10.0/24`. `asa_fw01.txt` has no neighbor table.
 | `host_web01.txt` | `HOST-WEB` at `192.0.2.140/25`. |
 | `show_leaf01.txt` | Show only. LLDP `LEAF01` `Ethernet1/1` to `HOST-WEB` `Ethernet0`. |
 
-Default `--mode underlay` on this folder reports `devices=21 l1_links=26`,
-writes no overlay file, and the command script has no `VRF-GW:`.
+Default `--mode underlay` on this folder reports `devices=20 l1_links=22`,
+writes no overlay file, and the command script has no `VRF-GW:`. The SVIs of
+devices the neighbor tables describe (for example both leaves and
+`ACCESS-SW01`) stay virtual ports with their IPs.
 `--mode overlay` finds VXLAN EVPN: one `NET:` for VLAN 10 (`WEB`) and a
 `VRF-GW:` for `TENANT`. VLAN 20 (`DATA`) is not a `NET:`. The leaf trunk
 stays an underlay L1 link. The Phase 1e counts above describe the original

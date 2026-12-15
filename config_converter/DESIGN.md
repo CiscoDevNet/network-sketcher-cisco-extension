@@ -307,6 +307,9 @@ itself as the source of truth").
   such as `sh cdp neig`) are read by `neighbor_parser.py` and become L1 links. A file that is only
   that show output is not turned into a device; the prompt hostname is matched to a device already
   loaded from a running-config. IOS-XR CDP is ignored. ASA CDP/LLDP is ignored. FTD LLDP is read.
+  A device that a neighbor table describes (own table, or named by another table) is excluded from
+  requirement C's SVI candidates, so its SVIs stay virtual ports; a cable listed by both ends is
+  drawn once.
 
 **Risks & edge cases**:
 - Directory input is a pattern other converters do not have; it departs from GUIDE.md's implicit

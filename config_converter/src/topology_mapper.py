@@ -247,7 +247,12 @@ def _matching_addresses(
     return found
 
 
-def build_subnet_groups(configs: Dict[str, ParsedConfig], cfg: Dict) -> List[SubnetGroup]:
+def build_subnet_groups(
+    configs: Dict[str, ParsedConfig],
+    cfg: Dict,
+    svi_covered_devices: Optional[Set[str]] = None,
+    svi_skipped: Optional[List[Tuple[str, str]]] = None,
+) -> List[SubnetGroup]:
     """Group every routed interface IP (across all devices) by network
     address + prefix length (DESIGN.md 4.3.1).
 
@@ -259,6 +264,14 @@ def build_subnet_groups(configs: Dict[str, ParsedConfig], cfg: Dict) -> List[Sub
     ``ParsedConfig.source_filename`` via ``_site_hint_from_source()`` --
     ``match_subnet_group()`` uses it to detect and exclude cross-site
     RFC1918 subnet reuse when ``cfg['site_scoping']`` is enabled.
+
+    ``svi_covered_devices`` (devices CDP/LLDP describes): their SVIs are left
+    out of the candidates. The physical cabling is already known from the
+    neighbor tables, so those SVIs stay virtual ports with their IPs instead
+    of becoming L1 endpoints. SVIs of devices without neighbor data keep
+    taking part, so subnet matching remains their fallback. Each skipped
+    ``(device, interface)`` is appended to ``svi_skipped``. An empty or
+    omitted set changes nothing.
     """
     ignore_virtual = cfg.get("ignore_virtual_ips", True)
     groups: Dict[str, SubnetGroup] = {}
@@ -283,6 +296,22 @@ def build_subnet_groups(configs: Dict[str, ParsedConfig], cfg: Dict) -> List[Sub
                 ))
                 if has_vip and ignore_virtual:
                     group.has_virtual_ip = True
+
+    if svi_covered_devices:
+        def covered_svi(c: SubnetCandidate) -> bool:
+            return (
+                c.device in svi_covered_devices
+                and c.iface_obj is not None and c.iface_obj.kind == "svi"
+            )
+
+        kept: List[SubnetGroup] = []
+        for group in groups.values():
+            if svi_skipped is not None:
+                svi_skipped.extend((c.device, c.interface) for c in group.candidates if covered_svi(c))
+            group.candidates = [c for c in group.candidates if not covered_svi(c)]
+            if group.candidates:
+                kept.append(group)
+        return kept
 
     return list(groups.values())
 
@@ -879,6 +908,8 @@ def infer_l1_links_from_subnets(
     configs: Dict[str, ParsedConfig],
     cfg: Dict,
     stencil_tiers: Optional[Dict[str, int]] = None,
+    svi_covered_devices: Optional[Set[str]] = None,
+    svi_skipped: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[List[NSL1Link], List[SubnetCandidate], List[str], List[Tuple[str, List[SubnetCandidate]]], List[MatchResult], int, Dict[str, int]]:
     """Top-level requirement-C entry point.
 
@@ -910,7 +941,9 @@ def infer_l1_links_from_subnets(
     convert.py's config_excluded_links.csv output need them and neither can
     be reconstructed from ``l1_links``/``unmatched_candidates`` alone.
     """
-    groups = build_subnet_groups(configs, cfg)
+    groups = build_subnet_groups(
+        configs, cfg, svi_covered_devices=svi_covered_devices, svi_skipped=svi_skipped,
+    )
     degree = compute_other_subnet_degree(configs)
     stencil_tiers = stencil_tiers or {}
 
@@ -2895,6 +2928,87 @@ def _new_dummy(
     )
 
 
+def _neighbor_name_index(
+    configs: Dict[str, ParsedConfig],
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Return ``(by_name, owners)``: lower-case device names (full and short)
+    and ``source_filename -> device`` for neighbor-table name resolution."""
+    by_name: Dict[str, str] = {}
+    owners: Dict[str, str] = {}
+    for name, parsed in configs.items():
+        by_name.setdefault(name.lower(), name)
+        by_name.setdefault(name.split(".")[0].lower(), name)
+        if parsed.source_filename:
+            owners[parsed.source_filename] = name
+    return by_name, owners
+
+
+def _neighbor_lookup(by_name: Dict[str, str], token: Optional[str]) -> Optional[str]:
+    """Resolve a CDP/LLDP device id or prompt to an input device name."""
+    if not token:
+        return None
+    key = hostname_from_device_id(token).lower()
+    return by_name.get(key) or by_name.get(token.strip().lower())
+
+
+def _resolve_neighbor_local(
+    entry: NeighborEntry,
+    by_name: Dict[str, str],
+    owners: Dict[str, str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve the device that owns a neighbor row.
+
+    Returns ``(device, None)`` or ``(None, reason)`` for a row that belongs to
+    no device in the input.
+    """
+    owner = owners.get(entry.source_label)
+    local = _neighbor_lookup(by_name, entry.local_prompt)
+    if local is None and entry.local_prompt:
+        prompt_name = hostname_from_device_id(entry.local_prompt)
+        if owner and prompt_name.lower() == owner.lower():
+            local = owner
+        else:
+            return None, (
+                f"{entry.source_label}: prompt {entry.local_prompt} is not a device in the input"
+            )
+    if local is None:
+        stem = entry.source_label.replace("\\", "/").split("/")[-1]
+        local = owner or _neighbor_lookup(by_name, stem)
+    if local is None:
+        return None, f"{entry.source_label}: neighbor show could not be matched to a device"
+    return local, None
+
+
+def neighbor_covered_devices(
+    entries: List[NeighborEntry],
+    configs: Dict[str, ParsedConfig],
+) -> Set[str]:
+    """Devices that CDP/LLDP data describes.
+
+    A device is covered when a usable neighbor row belongs to it (local side)
+    or names it as a neighbor found in the input (remote side). IOS-XR and
+    ASA/FTD CDP rows, management rows and MAC-only rows do not count.
+    """
+    covered: Set[str] = set()
+    if not entries:
+        return covered
+    by_name, owners = _neighbor_name_index(configs)
+    for entry in entries:
+        local, _problem = _resolve_neighbor_local(entry, by_name, owners)
+        if local is None:
+            continue
+        family = (configs[local].os_family or "").lower()
+        if entry.protocol == "cdp" and family in ("iosxr", "asa"):
+            continue
+        if entry.management or entry.mac_port:
+            continue
+        covered.add(local)
+        remote = _neighbor_lookup(by_name, entry.remote_name)
+        if remote is not None:
+            covered.add(remote)
+    return covered
+
+
 def apply_neighbor_links(
     entries: List[NeighborEntry],
     configs: Dict[str, ParsedConfig],
@@ -2916,45 +3030,18 @@ def apply_neighbor_links(
     if not entries:
         return devices, links, claimed, notes, rows
 
-    by_name: Dict[str, str] = {}
-    owners: Dict[str, str] = {}
-    for name, parsed in configs.items():
-        by_name.setdefault(name.lower(), name)
-        short = name.split(".")[0].lower()
-        by_name.setdefault(short, name)
-        if parsed.source_filename:
-            owners[parsed.source_filename] = name
+    by_name, owners = _neighbor_name_index(configs)
 
     def lookup(token: Optional[str]) -> Optional[str]:
-        if not token:
-            return None
-        key = hostname_from_device_id(token).lower()
-        return by_name.get(key) or by_name.get(token.strip().lower())
+        return _neighbor_lookup(by_name, token)
 
     skipped_families: Set[Tuple[str, str]] = set()
     grouped: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
 
     for entry in entries:
-        owner = owners.get(entry.source_label)
-        local = lookup(entry.local_prompt)
-        if local is None and entry.local_prompt:
-            prompt_name = hostname_from_device_id(entry.local_prompt)
-            if owner and prompt_name.lower() == owner.lower():
-                local = owner
-            else:
-                rows.append((
-                    "unmatched",
-                    f"{entry.source_label}: prompt {entry.local_prompt} is not a device in the input",
-                ))
-                continue
+        local, problem = _resolve_neighbor_local(entry, by_name, owners)
         if local is None:
-            stem = entry.source_label.replace("\\", "/").split("/")[-1]
-            local = owner or lookup(stem)
-        if local is None:
-            rows.append((
-                "unmatched",
-                f"{entry.source_label}: neighbor show could not be matched to a device",
-            ))
+            rows.append(("unmatched", problem or ""))
             continue
 
         family = (configs[local].os_family or "").lower()
@@ -2991,6 +3078,7 @@ def apply_neighbor_links(
 
     unknown_devices: Dict[str, str] = {}
     unknown_ports: Dict[str, int] = {}
+    drawn_cables: Set[frozenset] = set()
 
     def router_for(peer_key: str, peer_label: str) -> Tuple[str, str]:
         existing = unknown_devices.get(peer_key)
@@ -3071,6 +3159,12 @@ def apply_neighbor_links(
         item = unique[0]
         if item["known"]:
             peer, peer_port = item["remote"], item["remote_port"]
+            cable = frozenset({(local, local_port), (peer, peer_port)})
+            if cable in drawn_cables:
+                # The peer's own table already described this cable.
+                claimed.add((local, local_port))
+                continue
+            drawn_cables.add(cable)
             claimed.add((peer, peer_port))
             shown = item["label"]
         else:
@@ -3222,10 +3316,21 @@ def build_model(
     ]
 
     # Step 1 (requirement C).
+    covered = neighbor_covered_devices(neighbor_entries or [], configs)
+    svi_skipped: List[Tuple[str, str]] = []
     l1_links, unmatched, notes, l2_switch_specs, excluded, ambiguous_count, strategy_counts = (
-        infer_l1_links_from_subnets(configs, cfg, stencil_tiers=stencil_tiers)
+        infer_l1_links_from_subnets(
+            configs, cfg, stencil_tiers=stencil_tiers,
+            svi_covered_devices=covered, svi_skipped=svi_skipped,
+        )
     )
     report.notes.extend(notes)
+    if svi_skipped:
+        report.notes.append(
+            f"{len(svi_skipped)} SVI(s) in subnets that CDP/LLDP already describes were not "
+            "used as L1 endpoints; they stay virtual ports with their IPs "
+            "(see the Neighbor links section)."
+        )
     report.excluded_candidates = excluded
     report.excluded_links = sum(len(mr.unmatched) for mr in excluded)
     report.ambiguous_matches = ambiguous_count
@@ -3285,6 +3390,12 @@ def build_model(
     l1_links.extend(neighbor_links)
     report.notes.extend(neighbor_link_notes)
     report.neighbor_rows.extend(neighbor_rows)
+    for svi_device, svi_if in svi_skipped:
+        report.neighbor_rows.append((
+            "SVI",
+            f"{svi_device} {normalise_port_name(svi_if)} kept as a virtual port "
+            "(CDP/LLDP covers this subnet), not an L1 endpoint",
+        ))
     report.neighbor_l1_links = len(neighbor_links)
     report.inferred_l2_switches += sum(1 for dev in neighbor_devices if dev.name.startswith("Dummy_L2_"))
     report.inferred_peers += sum(1 for dev in neighbor_devices if dev.name.startswith("Dummy_RT_"))
