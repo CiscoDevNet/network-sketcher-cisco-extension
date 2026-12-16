@@ -266,8 +266,11 @@ itself as the source of truth").
   Filtering is **decode-based**, not an extension whitelist:
   1. Immediately skip extensions that are clearly binary (`.zip`, `.png`, `.jpg`, `.pdf`, `.xlsx`, `.docx`,
      `.exe`, `.dll`, `.pyc`, etc. — defined as `_BINARY_EXT_BLOCKLIST` in `convert.py`).
-  2. For all other files, try decoding in order `utf-8-sig` → `utf-8` → `latin-1`; skip and record in
-     the report if all fail, content is empty, or `\x00` is present (strong binary signal).
+  2. For all other files, `_read_text()` decodes UTF-32 / UTF-16 (BOM, or BOM-less ASCII text with a NUL
+     in every other byte), then `utf-8-sig` → `utf-8` → `latin-1`. It removes pager prompts (`--More--`,
+     `<--- More --->`), their erase sequences, and ANSI escapes. A file is skipped, and listed as a
+     `[WARN]` and in the report notes with its reason, if it is a binary extension, cannot be decoded,
+     is empty, or still holds `\x00` (strong binary signal).
   3. Files that pass are unconditionally passed to the next stage (multi-device split logic below) as
      "text files that may contain one or more device running-configs."
   4. `.gitignore` sample explicit rules (GUIDE.md §4) are maintained independently of this
@@ -304,7 +307,9 @@ itself as the source of truth").
   boundary markers (`Building configuration...`, etc.) are found; other `show` command output blocks
   are ignored by `_extract_interfaces_sectionwise()` (it recognizes blocks only at top-level
   keywords). **Exception:** `show cdp neighbors` and `show lldp neighbors` (including abbreviations
-  such as `sh cdp neig`) are read by `neighbor_parser.py` and become L1 links. A file that is only
+  such as `sh cdp neig`, `sho cdp nei det`; the word-by-word rules are in `classify_neighbor_command()`
+  and in `config_converter/README.md`, "CDP / LLDP neighbor tables") are read by `neighbor_parser.py`
+  and become L1 links. `show lldp neighbours` (British spelling) is not read. A file that is only
   that show output is not turned into a device; the prompt hostname is matched to a device already
   loaded from a running-config. IOS-XR CDP is ignored. ASA CDP/LLDP is ignored. FTD LLDP is read.
   A device that a neighbor table describes (own table, or named by another table) is excluded from

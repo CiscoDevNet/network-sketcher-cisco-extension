@@ -9,8 +9,14 @@ import tempfile
 import unittest
 
 from config_converter.src.config_parser import parse_all
-from config_converter.src.convert import _split_multi_device_blob, main as convert_main
+from config_converter.src.convert import (
+    _load_config_directory,
+    _split_multi_device_blob,
+    _strip_terminal_artifacts,
+    main as convert_main,
+)
 from config_converter.src.neighbor_parser import (
+    _split_prompt,
     classify_neighbor_command,
     extract_neighbor_entries,
     extract_neighbor_entries_from_map,
@@ -507,6 +513,129 @@ class CoveredSviTests(unittest.TestCase):
         ))
         self.assertEqual(report.neighbor_l1_links, 0)
         self.assertFalse(any(src == "SVI" for src, _detail in report.neighbor_rows))
+
+
+_ROW1 = "SW2                GigabitEthernet0/1   150  R S I  WS-C3850  GigabitEthernet0/1"
+_ROW2 = "SW2                GigabitEthernet0/2   150  R S I  WS-C3850  GigabitEthernet0/2"
+_HEADER = "Device-ID          Local Intrfce     Holdtme    Capability  Platform  Port ID"
+_SW1_CONFIG = "hostname SW1\ninterface GigabitEthernet0/1\ninterface GigabitEthernet0/2\n"
+_SW2_CONFIG = "hostname SW2\ninterface GigabitEthernet0/1\ninterface GigabitEthernet0/2\n"
+
+
+def _sw1_log(between: str) -> str:
+    """SW1 config with a CDP table; ``between`` separates the two rows."""
+    return f"{_SW1_CONFIG}SW1#show cdp neighbors\n{_HEADER}\n{_ROW1}\n{between}{_ROW2}\n"
+
+
+def _load_texts(files: dict) -> dict:
+    """Write ``{name: bytes}`` to a temp directory and load it as the converter does."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, data in files.items():
+            (pathlib.Path(tmp) / name).write_bytes(data)
+        return _load_config_directory(pathlib.Path(tmp), {})
+
+
+class PagerArtifactTests(unittest.TestCase):
+    """A captured session keeps ``--More--`` and its erase sequence."""
+
+    _EXPECTED = {
+        ("SW1", "GigabitEthernet 0/1", "SW2", "GigabitEthernet 0/1"),
+        ("SW1", "GigabitEthernet 0/2", "SW2", "GigabitEthernet 0/2"),
+    }
+
+    def _links(self, sw1_text: str) -> set:
+        raw = _load_texts({
+            "sw1.txt": sw1_text.encode("utf-8"),
+            "sw2.txt": _SW2_CONFIG.encode("utf-8"),
+        })
+        model, _report, _parsed = _build(raw)
+        return {e for e in _endpoints(model) if e[0] == "SW1"}
+
+    def test_clean_text_is_unchanged(self):
+        text = "interface Gi0/1\n ip address 192.0.2.1 255.255.255.0\n"
+        self.assertEqual(_strip_terminal_artifacts(text), text)
+
+    def test_backspace_erase_keeps_the_next_row(self):
+        erase = "\x08" * 10 + " " * 10 + "\x08" * 10
+        self.assertEqual(self._links(_sw1_log(f" --More-- {erase}")), self._EXPECTED)
+
+    def test_carriage_return_erase_keeps_the_next_row(self):
+        self.assertEqual(self._links(_sw1_log(" --More-- \r" + " " * 10 + "\r")), self._EXPECTED)
+
+    def test_asa_style_prompt_on_its_own_line(self):
+        self.assertEqual(self._links(_sw1_log("<--- More --->\n")), self._EXPECTED)
+
+    def test_ansi_escapes_are_removed_and_indentation_is_kept(self):
+        erase = "\x08" * 3 + " " * 3 + "\x08" * 3
+        text = f"\x1b[0m --More-- {erase} ip address 192.0.2.1 255.255.255.0\n"
+        self.assertEqual(_strip_terminal_artifacts(text), " ip address 192.0.2.1 255.255.255.0\n")
+
+
+class FileEncodingTests(unittest.TestCase):
+    """UTF-16 captures (PowerShell 5 ``>``) are read, and a skip is reported."""
+
+    def test_utf16_variants_are_read(self):
+        text = _SW1_CONFIG
+        files = {
+            "le_bom.txt": text.encode("utf-16"),
+            "be_bom.txt": b"\xfe\xff" + text.replace("SW1", "SW3").encode("utf-16-be"),
+            "no_bom.txt": text.replace("SW1", "SW4").encode("utf-16-le"),
+        }
+        raw = _load_texts(files)
+        self.assertEqual(set(raw), {"le_bom", "be_bom", "no_bom"})
+        self.assertEqual(raw["le_bom"], text)
+        self.assertIn("hostname SW3", raw["be_bom"])
+        self.assertIn("hostname SW4", raw["no_bom"])
+
+    def test_skipped_files_are_listed_with_a_reason(self):
+        skipped = []
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            (base / "ok.txt").write_text(_SW1_CONFIG, encoding="utf-8")
+            (base / "empty.txt").write_text("  \n", encoding="utf-8")
+            (base / "blob.dat").write_bytes(b"\x00\x01\x02\xff" * 64)
+            (base / "pic.png").write_bytes(b"\x89PNG")
+            raw = _load_config_directory(base, {}, skipped)
+        self.assertEqual(set(raw), {"ok"})
+        joined = "\n".join(skipped)
+        self.assertIn("empty.txt: skipped, is empty", joined)
+        self.assertIn("blob.dat: skipped", joined)
+        self.assertIn("pic.png: skipped, a binary file type", joined)
+
+
+class CommandAndPromptTests(unittest.TestCase):
+    def test_do_prefix_is_ignored(self):
+        self.assertEqual(classify_neighbor_command("do show cdp neighbors"), ("cdp", False))
+        self.assertEqual(classify_neighbor_command("do sh lldp neighbors detail"), ("lldp", True))
+        self.assertIsNone(classify_neighbor_command("do show lldp neighbours"))
+        self.assertIsNone(classify_neighbor_command("do show version"))
+
+    def test_do_show_with_and_without_a_prompt(self):
+        table = f"{_HEADER}\n{_ROW1}\n"
+        for first in ("SW1(config)#do show cdp neighbors", "do show cdp neighbors"):
+            entries, _notes = extract_neighbor_entries(f"{first}\n{table}", "sw1")
+            self.assertEqual(len(entries), 1, first)
+
+    def test_hostname_may_start_with_a_digit(self):
+        self.assertEqual(_split_prompt("1stfloor-sw#show cdp neighbors")[0], "1stfloor-sw")
+        self.assertIsNone(_split_prompt("10.0.0.1#show cdp neighbors"))
+        self.assertIsNone(_split_prompt("12#"))
+
+    def test_digit_hostname_selects_the_local_device(self):
+        texts = {
+            "a": (
+                "hostname 1stfloor-sw\ninterface GigabitEthernet0/1\n"
+                "1stfloor-sw#show cdp neighbors\n"
+                f"{_HEADER}\n"
+                "2ndfloor-sw        GigabitEthernet0/1   150  R S I  WS-C3850  GigabitEthernet0/1\n"
+            ),
+            "b": "hostname 2ndfloor-sw\ninterface GigabitEthernet0/1\n",
+        }
+        model, _report, _parsed = _build(texts)
+        self.assertIn(
+            ("1stfloor-sw", "GigabitEthernet 0/1", "2ndfloor-sw", "GigabitEthernet 0/1"),
+            _endpoints(model),
+        )
 
 
 if __name__ == "__main__":

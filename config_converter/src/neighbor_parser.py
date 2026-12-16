@@ -37,10 +37,11 @@ class NeighborEntry:
 
 
 _PROMPT = re.compile(
-    r"^(?:(?P<xr>RP/\d[\w./]*):)?(?P<host>[A-Za-z][\w.-]*)"
+    r"^(?:(?P<xr>RP/\d[\w./]*):)?"
+    r"(?P<host>(?=[\w.-]*[A-Za-z])[A-Za-z0-9][\w.-]*)"
     r"(?:\([^)]*\))?[>#]\s*(?P<cmd>.*)$"
 )
-_BARE_SHOW = re.compile(r"(?i)^(?:sh|sho|show)\s+\S")
+_BARE_SHOW = re.compile(r"(?i)^(?:do\s+)?(?:sh|sho|show)\s+\S")
 _HOSTNAME_LINE = re.compile(r"(?im)^hostname\s+\S+")
 _INTERFACE_LINE = re.compile(r"(?im)^interface\s+\S+")
 _CONFIG_BANNER = re.compile(
@@ -89,10 +90,12 @@ def classify_neighbor_command(command: str) -> Optional[Tuple[str, bool]]:
 
     Abbreviations must be a prefix of the full keyword: ``sh``/``sho``/
     ``show``, ``cdp`` (not ``cd``), ``lld``/``lldp``, ``nei`` or longer,
-    and ``det`` or longer. ``show version`` and ``sh clock`` are not
-    neighbor commands.
+    and ``det`` or longer. A leading ``do`` (config-mode ``do show ...``) is
+    ignored. ``show version`` and ``sh clock`` are not neighbor commands.
     """
     tokens = (command or "").split()
+    if tokens and tokens[0].lower() == "do":
+        tokens = tokens[1:]
     if len(tokens) < 3:
         return None
     if not _is_prefix(tokens[0], "show", 2):

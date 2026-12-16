@@ -46,6 +46,7 @@ running-config text files.
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 import json
 import pathlib
@@ -166,15 +167,8 @@ def _input_has_site_subdirectories(input_dir: pathlib.Path) -> bool:
             continue
         if _is_probably_binary(path) or _is_repo_documentation_file(path):
             continue
-        for encoding in ("utf-8-sig", "utf-8", "latin-1"):
-            try:
-                raw = path.read_text(encoding=encoding)
-                break
-            except (UnicodeDecodeError, LookupError, OSError):
-                raw = None
-        else:
-            raw = None
-        if raw is None or not raw.strip() or "\x00" in raw:
+        raw, _reason = _read_text(path)
+        if raw is None:
             continue
         sites_with_config.add(path.parent.name)
     return len(sites_with_config) >= 2
@@ -282,7 +276,111 @@ def _is_repo_documentation_file(path: pathlib.Path) -> bool:
     return path.stem.lower() == "readme"
 
 
-def _load_config_directory(input_dir: pathlib.Path, cfg: Dict[str, Any]) -> Dict[str, str]:
+# Terminal artifacts that end up in a captured session log. A pager prompt
+# (``--More--`` on IOS / NX-OS, ``<--- More --->`` on ASA) is erased on the
+# terminal with backspaces (``\x08`` x N, spaces, ``\x08`` x N) or with
+# ``\r`` + spaces + ``\r``; the log keeps all of it. The prompt starts at the
+# beginning of a line, so removing it leaves the next output line in place.
+_PAGER_TOKEN = r"(?:--[ \t]*More[ \t]*--|<---[ \t]*More[ \t]*--->)"
+_PAGER_ERASE = r"(?:\x08+ *\x08*|\r +\r)"
+_PAGER_ONLY_LINE = re.compile(
+    rf"(?im)^[ \t]*{_PAGER_TOKEN}[ \t]*(?:{_PAGER_ERASE})?[ \t]*\r?\n"
+)
+_PAGER_INLINE = re.compile(rf"(?i)[ \t]*{_PAGER_TOKEN}[ \t]*(?:{_PAGER_ERASE})?")
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _strip_terminal_artifacts(text: str) -> str:
+    """Remove pager prompts, their erase sequences, and ANSI escapes.
+
+    Text without those artifacts is returned unchanged. Leading spaces of a
+    real output line are kept, because the config parser reads indentation.
+    """
+    if not text:
+        return text
+    if "more" not in text.lower() and "\x1b" not in text and "\x08" not in text:
+        return text
+    text = _ANSI_ESCAPE.sub("", text)
+    text = _PAGER_ONLY_LINE.sub("", text)
+    text = _PAGER_INLINE.sub("", text)
+    return text.replace("\x08", "")
+
+
+def _decode_bytes(data: bytes) -> Optional[str]:
+    """Decode a text file, or return None when it is not text.
+
+    UTF-32 / UTF-16 with a BOM, and UTF-16 without a BOM (ASCII text with a
+    NUL in every other byte, as PowerShell 5 ``>`` redirection writes), are
+    read as such. Everything else tries ``utf-8-sig``, ``utf-8``, then
+    ``latin-1``, as before.
+    """
+    if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        try:
+            return data.decode("utf-32")
+        except UnicodeDecodeError:
+            pass
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    sample = data[:4096]
+    if len(sample) >= 4 and b"\x00" in sample:
+        even_nuls = sample[0::2].count(0)
+        odd_nuls = sample[1::2].count(0)
+        half = len(sample) // 2
+        for encoding, nuls, other in (
+            ("utf-16-le", odd_nuls, even_nuls),
+            ("utf-16-be", even_nuls, odd_nuls),
+        ):
+            if half and nuls >= half * 0.3 and other <= half * 0.02:
+                try:
+                    decoded = data.decode(encoding)
+                except UnicodeDecodeError:
+                    break
+                odd_controls = sum(
+                    1 for ch in decoded[:4096]
+                    if ord(ch) < 32 and ch not in "\t\n\r\x08\x0c\x1b"
+                )
+                if odd_controls == 0:
+                    return decoded
+                break
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return None
+
+
+def _read_text(path: pathlib.Path) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(text, None)`` for a usable text file, else ``(None, reason)``.
+
+    The text has pager prompts and ANSI escapes removed and uses ``\\n`` line
+    ends. The reason says why a file was skipped: unreadable, empty, or not
+    text (a NUL byte remains after decoding).
+    """
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return None, f"could not be read ({exc.__class__.__name__})"
+    raw = _decode_bytes(data)
+    if raw is None:
+        return None, "is not text in a supported encoding"
+    raw = _strip_terminal_artifacts(raw)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    if not raw.strip():
+        return None, "is empty"
+    if "\x00" in raw:
+        return None, "contains NUL bytes (binary, or an unsupported encoding)"
+    return raw, None
+
+
+def _load_config_directory(
+    input_dir: pathlib.Path,
+    cfg: Dict[str, Any],
+    skipped: Optional[List[str]] = None,
+) -> Dict[str, str]:
     """Scan ``input_dir`` for running-config text files and split any
     multi-device files into individual per-device chunks.
 
@@ -301,11 +399,12 @@ def _load_config_directory(input_dir: pathlib.Path, cfg: Dict[str, Any]) -> Dict
          structure.
       2. Skip any file whose extension is in ``_BINARY_EXT_BLOCKLIST``
          (fast path).
-      3. For every remaining file, attempt to decode as utf-8-sig, then
-         utf-8, then latin-1; skip if all three fail, the content is empty,
-         or it contains a NUL byte (silently -- Phase 1a scope; wiring a
-         skip-reason into config_report.md is deferred alongside the rest of
-         the report-writing work, DESIGN.md section 4.1.1).
+      3. For every remaining file, decode it with ``_read_text()``: UTF-32 /
+         UTF-16 (with or without a BOM) are read as such, then utf-8-sig,
+         utf-8, latin-1. Pager prompts (``--More--``) and ANSI escapes left
+         by a terminal capture are removed. A file that is empty, not text,
+         or still holds a NUL byte is skipped, and ``skipped`` (when given)
+         receives one ``"<file>: skipped, <reason>"`` line for it.
       4. Pass each successfully-decoded file's raw text through
          _split_multi_device_blob(). For a file that split into N>=2
          chunks, key them as ``<label>__1``, ``<label>__2``, ... ; a file
@@ -331,22 +430,20 @@ def _load_config_directory(input_dir: pathlib.Path, cfg: Dict[str, Any]) -> Dict
         candidates += sorted(p for p in input_dir.glob("*/*") if p.is_file())
 
     for path in candidates:
-        if _is_probably_binary(path) or _is_repo_documentation_file(path):
+        if _is_repo_documentation_file(path):
             continue
-
-        raw_text: Optional[str] = None
-        for encoding in ("utf-8-sig", "utf-8", "latin-1"):
-            try:
-                raw_text = path.read_text(encoding=encoding)
-                break
-            except (UnicodeDecodeError, LookupError):
-                continue
-            except OSError:
-                break
-        if raw_text is None or not raw_text.strip() or "\x00" in raw_text:
-            continue
-
         rel = path.relative_to(input_dir)
+        if _is_probably_binary(path):
+            if skipped is not None:
+                skipped.append(f"{rel.as_posix()}: skipped, a binary file type")
+            continue
+
+        raw_text, reason = _read_text(path)
+        if raw_text is None:
+            if skipped is not None:
+                skipped.append(f"{rel.as_posix()}: skipped, {reason}")
+            continue
+
         stem = rel.with_suffix("").as_posix()
         if not recursive_scan and site_scoping and len(rel.parts) > 1:
             label_base = stem  # already "<site>/<filename_stem>" via as_posix()
@@ -474,8 +571,11 @@ def main(argv: Optional[list] = None) -> int:
     _apply_site_scoping_default(input_dir, cfg, explicit_keys)
 
     print(f"[1/4] Scanning config directory: {input_dir}")
-    raw_configs = _load_config_directory(input_dir, cfg)
+    skipped_files: List[str] = []
+    raw_configs = _load_config_directory(input_dir, cfg, skipped_files)
     print(f"        {len(raw_configs)} file(s) found")
+    for line in skipped_files:
+        print(f"[WARN] {line}", file=sys.stderr)
 
     print("[2/4] Parsing running-configs ...")
     device_texts, show_texts = split_show_only_texts(raw_configs)
@@ -492,6 +592,7 @@ def main(argv: Optional[list] = None) -> int:
     )
     script = build_command_script(model)
     _note_dropped_ips(script, report.notes)
+    report.notes.extend(skipped_files)
     n_commands = sum(script.counts.values())
 
     print("[4/4] Writing outputs ...")

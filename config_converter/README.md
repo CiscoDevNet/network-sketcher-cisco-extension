@@ -99,6 +99,39 @@ its own file, or appended to a config. The command may be abbreviated
 prompt matches no loaded device is listed in `config_report.md` and does
 not create a device.
 
+A command line is read when its words match the table below. Matching is
+case-insensitive. A word written in short form must be a prefix of the full
+word, with at least the number of letters shown.
+
+| Word | Accepted | Not accepted |
+|---|---|---|
+| 1st | `show`, `sh`, `sho`, each optionally after `do` (config-mode `do show ...`) | any other first word |
+| 2nd | `cdp` (full word only), `lld`, `lldp` | `cd` (too short for CDP) |
+| 3rd | `neighbors`, `neighbor`, `neig`, `nei` (3 letters or more) | `neighbours` (British spelling), `entry` |
+| 4th on | `detail`, `det` and longer, as detail mode | `dtl` (read as the summary table, not detail). Other words, such as an interface name or `| include ...`, are ignored |
+
+Rules that follow from the table:
+
+- `show cdp` and `show lldp` alone (fewer than three words) are ignored.
+- A line that starts with `show`, `sh`, or `sho` (or `do show ...`) without a
+  prompt is still read, so a table pasted without a prompt works.
+- `show cdp neighbors Gi0/1` is read as the summary table. The parser does
+  not use the interface argument; it reads the rows of the output as they are.
+- A prompt hostname may start with a digit (`1stfloor-sw#`). It must contain
+  at least one letter, so `10.0.0.1#` is not a prompt.
+
+Known gap: the British spelling `show lldp neighbours` is not read. Cisco CLI
+does not accept it, so it does not appear in a captured session. Change it to
+`neighbors` (or `neighbor` / `nei`) if you typed it by hand.
+
+**Captured session logs.** Input files may be UTF-8, or UTF-16 / UTF-32 (the
+file PowerShell 5 `>` and `Out-File` write), with or without a BOM. Pager
+prompts left in a terminal capture (`--More--`, ASA `<--- More --->`), the
+backspace or carriage-return sequence that erases them, and ANSI colour
+escapes are removed before parsing. Text without them is not changed. A file
+that is skipped (binary type, empty, or not text) is listed as a `[WARN]` on
+the console and in the `config_report.md` notes, with the reason.
+
 - IOS, IOS-XE, and NX-OS: CDP and LLDP.
 - IOS-XR: LLDP only. `show cdp neighbors` on IOS-XR, including `sh cdp neig`,
   is ignored.
@@ -333,6 +366,11 @@ these automatically:
   drawn once (Issue #6).
 - **Fix: SVIs of CDP/LLDP-covered devices** stay virtual ports with their IPs
   instead of becoming L1 endpoints with `Dummy_L2_<n>` switches (Issue #7).
+- **Captured logs are read more widely.** `--More--` / `<--- More --->` and
+  their erase sequences are removed, UTF-16 / UTF-32 files are decoded (they
+  used to be skipped without a message), `do show cdp neighbors` is read, and
+  a prompt hostname may start with a digit. A skipped input file is now
+  reported with its reason.
 
 ### Untagged (native) VLAN notation
 
