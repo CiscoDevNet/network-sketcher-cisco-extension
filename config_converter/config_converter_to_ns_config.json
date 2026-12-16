@@ -54,9 +54,14 @@
         "description": "When an access-layer device (Switch stencil) has an unmatched subnet peer, synthesize at most one aggregated placeholder device per real device instead of one per interface, to avoid diagram clutter. This is now the ONLY granularity control for inferred devices (the naming format itself is fixed, see DESIGN.md 4.5.1).",
         "sample": false
     },
+    "wan_cloud_waypoint": {
+        "value": false,
+        "description": "If false (DEFAULT, DESIGN.md 4.6.1), no shared WAN/Internet cloud waypoint is drawn: a WAN-classified interface with no peer in the input gets its own gray Dummy_RT_<n> peer like any other unmatched interface, and connected components stay separate areas with no waypoint between them (assume_fully_connected then has nothing to connect to). If true, the former behaviour returns: WAN-classified interfaces link to one gray 'Dummy_CL_1' cloud in a top-row 'wan_wp_' area, and assume_fully_connected star-connects isolated components to it.",
+        "sample": true
+    },
     "assume_fully_connected": {
         "value": true,
-        "description": "If true (DEFAULT, per DESIGN.md 8.1 decision 1), isolated topology components (connected components with no path to the rest of the network, EXCLUDING any component already placed in the isolated_area_name area by requirement G) are star-connected to one shared gray 'Dummy_CL_1' cloud waypoint so every device ends up reachable, per requirement F. If false, isolated components are placed as independent areas with no inferred inter-area link (opt-in conservative policy).",
+        "description": "Only used when wan_cloud_waypoint is true. If true (per DESIGN.md 8.1 decision 1), isolated topology components (connected components with no path to the rest of the network, EXCLUDING any component already placed in the isolated_area_name area by requirement G) are star-connected to the shared gray 'Dummy_CL_1' cloud waypoint so every device ends up reachable, per requirement F. If false, isolated components are placed as independent areas with no inferred inter-area link.",
         "sample": false
     },
     "min_component_size_for_inference": {
@@ -76,7 +81,7 @@
     },
     "wan_confidence_threshold": {
         "value": 0.5,
-        "description": "Minimum weighted WAN score (see DESIGN.md section 4.8, wan_signal_weights) for an unmatched interface to be linked to the shared gray WAN/Internet cloud waypoint instead of a generic inferred peer device.",
+        "description": "Minimum weighted WAN score (see DESIGN.md section 4.8, wan_signal_weights) for an unmatched interface to count as WAN. With wan_cloud_waypoint false (default) such an interface gets its own inferred Dummy_RT_<n> peer instead of sharing one per device; with wan_cloud_waypoint true it links to the shared gray WAN/Internet cloud waypoint.",
         "sample": 0.6
     },
     "wan_signal_weights": {
@@ -103,6 +108,21 @@
         "value": ["wan", "internet", "isp", "mpls", "uplink"],
         "description": "Description-field keywords (case-insensitive substring match, English/technical terms only per DESIGN.md 8.4 decision 13) that trigger the 'description_keyword_match' entry in wan_signal_weights.",
         "sample": ["wan", "isp", "circuit"]
+    },
+    "crowded_row_threshold": {
+        "value": 12,
+        "description": "When one row of an area holds more devices than this, that area is re-layered so fewer L1 links run over devices: real devices keep their name/stencil tier but are split further by hop count from the most central redundant cluster (core / distribution / access), every inferred device (Dummy_*, CDP/LLDP-named outside peer) gets a row of its own next to its neighbours, and the rows are ordered by block-aware median sweeps. 0 disables it and keeps the plain tier layout for every area.",
+        "sample": 20
+    },
+    "inferred_row_wrap": {
+        "value": "auto",
+        "description": "In an area re-layered by crowded_row_threshold, a row made only of inferred devices that is longer than this is folded into several rows in its place, every fold keeping the order of the devices it attaches to (device i goes to fold i mod folds). 'auto' (default) folds to the length of the longest row that holds a real device (at least 12), so no inferred row is wider than the real rows; a number forces that length; 0 never folds. Folding makes the drawing less wide at the cost of more links running over the folded devices.",
+        "sample": 24
+    },
+    "area_packing": {
+        "value": "square",
+        "description": "'square' (default): areas are flowed into rows, largest first, choosing the row width that brings the whole drawing closest to as wide as it is tall (a very wide area gets a row of its own and the others pack below it; Network Sketcher centres each area row). 'single_row': every area on one row, the former layout.",
+        "sample": "single_row"
     },
     "role_keyword_overrides": {
         "value": {},

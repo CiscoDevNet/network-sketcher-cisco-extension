@@ -56,6 +56,12 @@ independently in ``cml_converter/src/topology_mapper.py`` (no shared module).
 The remaining converters (aci / catc / nd / netbox / template) keep their
 original, unmodified ``_IFACE_TYPE_PATTERNS`` / ``normalise_port_name()``.
 
+**Third intentional, DOCUMENTED deviation** (DESIGN.md 4.4.2):
+``build_area_layout()`` takes an optional ``area_placers`` map so the caller
+can order the rows of selected areas with its own column placer (config_
+converter's crowded-area ordering lives in ``layout.py``). Without the
+argument every area uses ``_place_columns`` exactly as before.
+
 Do NOT add any OTHER config_converter-specific logic here — anything specific
 to parsing running-configs, inferring L1 links from IP subnets, WAN
 detection, or closed-environment DETECTION (as opposed to this file's
@@ -87,9 +93,11 @@ import re
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .stencil_mapper import StencilMapping
+
+ColumnPlacer = Callable[[List[List[str]], Dict[str, Set[str]]], List[List[str]]]
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +457,7 @@ def build_area_layout(
     l1_links: Optional[List[NSL1Link]] = None,
     layout: str = "auto",
     isolated_area_name: str = "isolated",
+    area_placers: Optional[Dict[str, ColumnPlacer]] = None,
 ) -> Tuple[List[List[str]], Dict[str, List[List[str]]]]:
     """Return (area_layout, area_to_device_grid).
 
@@ -476,6 +485,9 @@ def build_area_layout(
         and ``_area_sort_key()`` below. It is rendered as a normal
         (non-WayPoint) tiered grid area like any other, only its horizontal
         position differs.
+      - ``area_placers`` maps an area name (as passed in, before the
+        ``_wp_`` rename) to the column placer used for its tier rows instead
+        of ``_place_columns``.
     """
     by_area: Dict[str, List[NSDevice]] = {}
     for d in devices.values():
@@ -531,7 +543,8 @@ def build_area_layout(
             tier_rows: List[List[str]] = [
                 sorted(row_buckets[row_idx]) for row_idx in sorted(row_buckets.keys())
             ]
-            grid = _place_columns(tier_rows, adjacency)
+            placer = (area_placers or {}).get(orig_area, _place_columns)
+            grid = placer(tier_rows, adjacency)
         area_to_grid[rendered] = grid
 
     # Area layout assembly (DESIGN.md 4.7.1, section 5 risk R-WP-TOP): WayPoint

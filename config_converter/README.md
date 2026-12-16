@@ -275,23 +275,37 @@ Written to the same directory as `--out`:
 | `overlay_report.md` | Overlay types found, and how they follow the underlay. Same modes |
 
 Every inferred device uses the naming convention `Dummy_<TC>_<n>` (e.g.
-`Dummy_L2_1`, `Dummy_RT_2`, `Dummy_CL_1`) with inferred ports `Dummy 0`,
+`Dummy_L2_1`, `Dummy_RT_2`; `Dummy_CL_1` only with `wan_cloud_waypoint: true`) with inferred ports `Dummy 0`,
 `Dummy 1`, … — see `DESIGN.md` section 4.5.1. The exception is a CDP/LLDP
 neighbor that is not in the input: it keeps the hostname and port names
 its neighbor table reports.
 
 ### Area grouping (L1 diagram)
 
-- **Non-waypoint connected components** each become their own side-by-side
-  area. Waypoints (`Dummy_CL_*`, `stencil_type == NS_CLOUD`) do **not** bridge
-  separate device groups. Single component → `default`; multiple → `segment_NN`.
+- **Connected components** each become their own area. No waypoint joins
+  areas: a WAN-classified interface with no peer in the input gets its own
+  gray `Dummy_RT_<n>`. Single component → `default`; multiple → `segment_NN`.
 - **Linkless devices** (no L1 wiring) and **fully-closed** devices (requirement
   G) share one dedicated area (`isolated_area_name`, default **`"Closed"`**),
-  sorted rightmost.
-- **Waypoints** render in a top-row `*_wp_` cloud area; multiple waypoint
-  devices in one area are laid out horizontally.
+  placed last.
+- **Areas are laid out on several rows** so the whole drawing is about as
+  wide as it is tall (`area_packing: "square"`). Largest areas come first; a
+  very wide area gets a row of its own and the others pack below it.
+  `"single_row"` keeps every area on one row.
+- **Crowded areas get more rows.** When one row of an area holds more than
+  `crowded_row_threshold` devices (default 12), real devices are split
+  further by hop count from the core, each inferred device (gray `Dummy_*`
+  or CDP/LLDP-named outside peer) gets a row of its own right above or below
+  its neighbours, and the rows are re-ordered to keep linked devices close.
+  Rows of inferred devices are then folded to the length of the longest
+  row with a real device (`inferred_row_wrap: "auto"`), so the area is less
+  wide; folding draws more links over the folded devices, `0` turns it off.
+  Set `crowded_row_threshold` to `0` for the plain tier layout.
+- **`wan_cloud_waypoint: true`** brings back the former shared WAN/Internet
+  cloud `Dummy_CL_1` in a top-row `wan_wp_` area, and with it
+  `assume_fully_connected`, which links every isolated component to it.
 
-See `DESIGN.md` sections 4.4.1 and 4.7.2.
+See `DESIGN.md` sections 4.4.1, 4.4.2, 4.4.3, 4.6.1 and 4.7.2.
 
 ---
 
@@ -301,7 +315,7 @@ The repository ships one reference input set under **`Input_data/sample1/`** —
 the original seven running-configs plus CDP/LLDP show text and one VXLAN EVPN
 leaf pair (RFC 5737 / RFC 1918 documentation addresses). See
 `Input_data/sample1/README.md` for the per-file breakdown. Default underlay
-conversion of that folder reports `devices=20 l1_links=22`.
+conversion of that folder reports `devices=19 l1_links=16`.
 
 `Input_data/` is the root folder for your own exports: add additional sample
 subdirectories (e.g. `Input_data/site_a/`, `Input_data/production/`) or point
@@ -343,8 +357,9 @@ multi-subdirectory inputs).
 | Cross-site | `site_scoping` (auto-detected for multi-subdir layouts) |
 | WAN scoring | `wan_signal_weights`, `wan_confidence_threshold`, `wan_interface_overrides` |
 | Isolation | `closed_environment_detection`, `isolated_area_name` (default `"Closed"`) |
-| Connectivity policy | `assume_fully_connected` (default `true`) |
+| Connectivity policy | `wan_cloud_waypoint` (default `false`), `assume_fully_connected` (used only with the cloud) |
 | Overrides | `stencil_overrides`, `color_overrides`, `role_keyword_overrides` |
+| Layout | `crowded_row_threshold` (default `12`), `inferred_row_wrap` (default `"auto"`), `area_packing` (default `"square"`) |
 
 Each key documents its default, effect, and a `sample` value. See `DESIGN.md`
 section 7 for the full schema rationale.
@@ -403,7 +418,8 @@ these automatically:
   the underlay L1, including links that came from CDP/LLDP.
 - **`Input_data/sample1/`** holds the campus configs, mixed CDP/LLDP show
   text, and one EVPN leaf pair. Default underlay conversion of that folder
-  reports `devices=20 l1_links=22`.
+  reported `devices=20 l1_links=22` at the time (`devices=19 l1_links=16`
+  since the WAN cloud waypoint was removed, see below).
 - **Fix: CDP detail interface names** no longer keep the trailing comma of
   `Interface: TenGigabitEthernet1/0/1,`, and a cable that both ends list is
   drawn once (Issue #6).
@@ -458,7 +474,35 @@ these automatically:
   table reports, instead of `Dummy_RT_<n>` / `Dummy <n>`. In
   `Input_data/sample1/` the IOS-XR peer is now `LAB-XR-PEER`
   `GigabitEthernet 0/0/0/1`; its name contains `peer`, so it is placed on the
-  WAN tier and is the device of that segment that links to `Dummy_CL_1`.
+  WAN tier.
+- **Crowded areas get more rows (`crowded_row_threshold`, default 12).** In
+  a large CDP-cabled campus every switch used to share one row, so links ran
+  over the wide boxes in between. Such an area now splits real devices by
+  depth from the core, gives inferred devices rows of their own beside their
+  neighbours, and orders rows by block-aware median sweeps. Areas below the
+  threshold, including all of `Input_data/sample1/`, keep their rows; `0`
+  restores the old layout everywhere.
+- **Long rows of inferred devices are folded (`inferred_row_wrap`, default
+  `"auto"`).** In a re-layered area, a row of inferred devices longer than
+  the longest row with a real device is folded into several rows in its
+  place, keeping the order of the devices they attach to.
+- **No shared WAN cloud waypoint (`wan_cloud_waypoint`, default `false`).**
+  `Dummy_CL_1` and the `wan_wp_` area are gone: a WAN-classified interface
+  with no peer gets its own gray `Dummy_RT_<n>`, and components that were
+  only joined through the cloud by `assume_fully_connected` stay separate
+  areas. In `Input_data/sample1/` this removes the cloud and its six links
+  (`devices=20 l1_links=22` → `devices=19 l1_links=16`) and the "INFERRED:
+  assumed connectivity" note in Attribute-D. `true` restores the cloud.
+- **Areas are laid out on several rows (`area_packing`, default
+  `"square"`).** The row width is chosen so the whole drawing is about as
+  wide as it is tall. `Input_data/sample1/` goes from one row of six areas
+  to `[['segment_01','segment_02'],['segment_03','segment_04','segment_05'],['segment_06']]`;
+  `"single_row"` keeps the former single row.
+- **Measured on a large CDP-cabled campus** (offline-engine L1 pptx, whole
+  drawing): links drawn over another device 142 → 169, crossings
+  30 915 → 7 869, width/height 38.5 → 4.7. Without folding
+  (`inferred_row_wrap: 0`) the same campus gives 76 links over a device,
+  8 310 crossings and 9.6.
 
 ### Untagged (native) VLAN notation
 

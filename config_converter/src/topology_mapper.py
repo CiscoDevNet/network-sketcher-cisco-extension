@@ -103,6 +103,7 @@ are accepted as-is, no fallback naming scheme is needed.
 from __future__ import annotations
 
 import csv
+import functools
 import ipaddress
 import itertools
 import re
@@ -144,6 +145,11 @@ _TIER = {
 # "Observed vs. inferred WayPoints"). Every device requirements E/F/H invent
 # MUST use this colour; never the observed-WayPoint light blue (220,230,242).
 GRAY = (200, 200, 200)
+
+# DESIGN.md 4.4.2: rows of inferred devices in a crowded area are folded to
+# this many devices (``inferred_row_wrap``): "auto" = the longest row that
+# holds a real device (at least 12), 0 = never fold.
+_DEFAULT_INFERRED_ROW_WRAP = "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -1467,6 +1473,7 @@ def synthesize_inferred_peers(
     port_counters: Dict[str, int] = {}
     aggregate = cfg.get("aggregate_access_peers", True)
     threshold = cfg.get("wan_confidence_threshold", 0.5)
+    use_cloud = bool(cfg.get("wan_cloud_waypoint", False))
     aggregated_device_for: Dict[str, str] = {}
     wan_cloud_created = False
 
@@ -1475,17 +1482,14 @@ def synthesize_inferred_peers(
         port_counters[dev_name] = idx + 1
         return f"Dummy {idx}"
 
-    def _new_peer_device() -> NSDevice:
+    def _new_peer_device(reason: str = (
+        "No matching subnet peer found in the input corpus "
+        "(requirement E, DESIGN.md 4.5)"
+    )) -> NSDevice:
         code = sten.DUMMY_TYPE_CODES[sten.NS_ROUTER]
         type_counters[code] = type_counters.get(code, 0) + 1
         name = f"Dummy_{code}_{type_counters[code]}"
-        mapping = sten.map_inferred_peer(
-            name, "peer",
-            reason=(
-                "No matching subnet peer found in the input corpus "
-                "(requirement E, DESIGN.md 4.5)"
-            ),
-        )
+        mapping = sten.map_inferred_peer(name, "peer", reason=reason)
         return NSDevice(
             name=name, area="default", row=_TIER[sten.NS_ROUTER],
             stencil=mapping, is_endpoint=True, default_color=GRAY,
@@ -1493,6 +1497,19 @@ def synthesize_inferred_peers(
 
     for cand in unmatched:
         score = wan_scores.get((cand.device, cand.interface), 0.0)
+
+        if score >= threshold and not use_cloud:
+            dev = _new_peer_device(
+                f"WAN-classified interface {cand.device} "
+                f"{normalise_port_name(cand.interface)} with no peer in the input "
+                "(requirements E+H, DESIGN.md 4.5/4.8; wan_cloud_waypoint=false)"
+            )
+            devices.append(dev)
+            links.append(NSL1Link(
+                a_device=cand.device, a_port=normalise_port_name(cand.interface),
+                b_device=dev.name, b_port=_next_port(dev.name),
+            ))
+            continue
 
         if score >= threshold:
             if not wan_cloud_created:
@@ -1629,8 +1646,12 @@ def ensure_full_connectivity(
          "INFERRED: assumed connectivity, not observed" note (DESIGN.md 4.6
          risk note) so the visualisation never implies this link was
          actually observed in a config.
+
+    DESIGN.md 4.6.1: the cloud is off by default (``wan_cloud_waypoint``
+    false), and without it there is nothing to stitch components to, so
+    they simply stay separate areas.
     """
-    if not cfg.get("assume_fully_connected", True):
+    if not cfg.get("wan_cloud_waypoint", False) or not cfg.get("assume_fully_connected", True):
         return [], []
 
     eligible_names = [name for name in model.devices if name not in closed_devices]
@@ -3761,10 +3782,42 @@ def build_model(
         else:
             dev.area = isolated_area_name
 
+    # DESIGN.md 4.4.2: an area whose busiest row is crowded gets more rows
+    # (real devices by depth from the core, inferred devices on rows of
+    # their own) and block-aware median ordering, so fewer links run over
+    # devices. Other areas keep the layout above unchanged.
+    crowd = int(cfg.get("crowded_row_threshold", 12) or 0)
+    crowded = set()
+    if crowd > 0:
+        crowded = layout.refine_crowded_rows(
+            model.devices, model.l1_links, crowd=crowd,
+            skip_areas={"wan", isolated_area_name},
+        )
+    if crowded:
+        report.notes.append(
+            f"{len(crowded)} area(s) had more than {crowd} devices on one row "
+            f"({', '.join(sorted(crowded))}); their rows were split by depth from "
+            "the core and inferred devices were given rows of their own "
+            "(crowded_row_threshold)."
+        )
+    wrap_setting = cfg.get("inferred_row_wrap", _DEFAULT_INFERRED_ROW_WRAP)
+    wrap = -1 if wrap_setting == "auto" else max(0, int(wrap_setting or 0))
+    placers = {}
+    for area in crowded:
+        foldable = {
+            n for n, d in model.devices.items()
+            if d.area == area and "inferred" in (d.stencil.tags or [])
+        }
+        placers[area] = functools.partial(layout.order_rows_by_blocks, wrap=wrap, wrappable=foldable)
     areas, area_to_devices = build_area_layout(
         model.devices, model.l1_links, layout="auto",
         isolated_area_name=isolated_area_name,
+        area_placers=placers,
     )
+    # DESIGN.md 4.4.3: area rows are re-flowed so the drawing is about as
+    # wide as it is tall, instead of one long row of areas.
+    if cfg.get("area_packing", "square") == "square":
+        areas = layout.pack_area_rows(areas, area_to_devices, model.l1_links)
     model.areas = areas
     model.area_to_devices = area_to_devices
 

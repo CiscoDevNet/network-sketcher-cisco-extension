@@ -100,7 +100,9 @@ or the campus `10.10.10.0/24`. `asa_fw01.txt` has no neighbor table.
 | `host_web01.txt` | `HOST-WEB` at `192.0.2.140/25`. |
 | `show_leaf01.txt` | Show only. LLDP `LEAF01` `Ethernet1/1` to `HOST-WEB` `Ethernet0`. |
 
-Default `--mode underlay` on this folder reports `devices=20 l1_links=22`,
+Default `--mode underlay` on this folder reports `devices=19 l1_links=16`
+(no shared WAN cloud waypoint any more; the six areas are laid out on three
+rows; `wan_cloud_waypoint: true` gives the former `devices=20 l1_links=22`),
 writes no overlay file, and the command script has no `VRF-GW:`. The SVIs of
 devices the neighbor tables describe (for example both leaves and
 `ACCESS-SW01`) stay virtual ports with their IPs.

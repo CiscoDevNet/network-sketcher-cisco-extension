@@ -760,6 +760,41 @@ Because `netbox_layout.py` is nearly metadata-agnostic (see §1.3), it is **larg
 
 **Regression**: Area-grouping behaviour was verified deterministically (identical across two runs) against multiple ad-hoc corpora during development. The **only bundled reference lab** shipped with the repository is `Input_data/sample1/` (7 files / 13 devices); re-run with `--input Input_data/sample1/` for local smoke testing.
 
+### 4.4.2 Crowded Areas — More Rows and Block-Aware Ordering
+
+**Problem**: hostname keywords and stencil types often give every device of a large site the same tier, so one row holds dozens of devices. Network Sketcher draws a device as wide as its busier top/bottom port edge and as tall as its same-row ports, centres every row in its area, and draws each L1 link as a straight line. With one crowded row, links between devices of that row run over everything in between, links to the rows above and below cut through the wide neighbours, and the drawing becomes many times wider than it is tall.
+
+**Trigger**: an area (not the `wan` waypoint area, not `isolated_area_name`) whose busiest row holds more than `crowded_row_threshold` devices (default 12, `0` disables) and that has at least 6 real devices. Other areas keep the §4.4 layout byte for byte; `Input_data/sample1/` is not affected.
+
+**Rows** (`layout.refine_crowded_rows()`, run in `build_model()` just before `build_area_layout()`):
+1. Real devices keep their §4.4 row as the primary key and are split further by hop count from the most central redundant cluster of the real-device graph (`detect_device_clusters()`; highest mean closeness, ties by summed betweenness). Cluster members share the smallest depth, so redundant pairs stay on one row. Core, distribution and access therefore land on separate rows even when their names say nothing.
+2. Real rows use even numbers and inferred devices (stencil tag `inferred`: `Dummy_*` and CDP/LLDP-named outside peers) odd numbers. An inferred device sits between its neighbours when they are on different rows, otherwise directly above or below the row they share, whichever is narrower. This is netbox_converter's "stub on the next row of its parent" idea, extended to both sides so the outside peers of one distribution pair do not all pile onto one row.
+
+**Ordering** (`layout.order_rows_by_blocks()`, passed to `build_area_layout()` through its `area_placers` argument): netbox_converter's alternating median sweeps, but devices joined by a same-row link form a block that moves as one unit (inside a block `ns_model._order_row()` keeps same-row links short). The sweep with the fewest crossings between adjacent rows (Fenwick-tree inversion count) wins.
+
+**Folding** (`inferred_row_wrap`, default `"auto"`): after ordering, a row made only of inferred devices that is longer than the wrap length is folded into `ceil(len / wrap)` rows in its place; device `i` of the ordered row goes to fold `i mod folds`, so each fold keeps the order of the devices it attaches to and stays between the same two neighbouring rows (next to its parents). `"auto"` uses the length of the longest row of the area that holds a real device (at least 12): real rows are never folded, so folding further than that only adds links over devices without making the area narrower. A number forces the length; `0` turns folding off.
+
+**Measurement** (one large CDP-cabled campus that is not part of this repository; numbers from the L1 pptx the offline engine exports; "over a device" = links whose straight segment passes through a box that is not one of its ends; width/height of the whole drawing including area frames):
+
+| Layout | Links over a device | Link-device overlaps | Link crossings | Width / height |
+|---|---|---|---|---|
+| §4.4 only, single area row, WAN cloud (before) | 142 | 587 | 30 915 | 38.5 |
+| §4.4.2 rows + ordering, single area row, WAN cloud | 77 | 82 | 8 400 | 17.7 |
+| + no cloud (§4.6.1) + area rows (§4.4.3), no folding | 76 | 82 | 8 310 | 9.6 |
+| + folding `"auto"` — default | 169 | 189 | 7 869 | 4.7 |
+
+Options measured and not kept (same corpus, engine-geometry simulator): graph-centre layering (`nx.center`) mixed core and distribution; netbox_converter's ordering without blocks cut crossings but pulled same-row pairs apart (more overlaps); placing inferred devices on the next real row kept the main area many times wider than tall; weighting the above/below choice by the real links crossing the gap made no clear difference. Folding to 12 instead of `"auto"` (offline engine) lowered width/height only from 4.7 to 3.4 while links over a device rose from 169 to 205 (crossings 7 011), because the longest real row still sets the width.
+
+### 4.4.3 Area Rows — A Roughly Square Drawing
+
+Network Sketcher's `add area_location` grid lays out each area row on its own: the areas of a row are packed left to right and the row is centred under the widest row (verified on the offline engine: `[['a1'],['a2','a3','a4']]` puts the three small areas side by side, centred below a wide `a1`; columns are not aligned across rows). `layout.pack_area_rows()` (`area_packing: "square"`, default) uses that:
+
+1. estimate every area's drawn size from its grid with the box rules above (`estimate_area_size()`: label or busier top/bottom port edge for width, busier side edge for height, constant gaps and margins measured on engine output);
+2. keep the area order of `build_area_layout()` (largest component first, `isolated_area_name` last) and flow the areas into rows under a width limit, trying limits from the widest area up to the full single row;
+3. keep the packing whose whole-drawing width/height is closest to 1 (fewer rows on a tie).
+
+A very wide area therefore gets a row of its own and the smaller ones pack below it. Waypoint rows (only with `wan_cloud_waypoint: true`) stay on top. `"single_row"` keeps the former single row. The overlay walks the underlay area rows, so it follows the same arrangement.
+
 ---
 
 ### 4.5 Requirement E — Inferred Device Generation
@@ -943,6 +978,18 @@ positioned as "reference to the idea" rather than "reuse")
 - Requirement F default is comprehensive (`assume_fully_connected: true`) → this section (§8.1 Decision Item 1).
 - Requirement F and Requirement G priority is resolved by "placing closed-judgment devices in a dedicated isolation area"
   → this section and §4.7 (§8.1 Decision Item 2).
+
+#### 4.6.1 No WAN Cloud Waypoint by Default (supersedes the default of §4.6 and §4.8's cloud)
+
+**Decision (user request)**: the shared WAN/Internet cloud `Dummy_CL_1` and its `wan_wp_` waypoint area are no longer drawn. A waypoint that joins areas is a pure invention: no config shows that the components meet there, and in a large drawing its star of long links crosses everything.
+
+- `wan_cloud_waypoint` (default `false`). With `false`:
+  - requirement H still scores interfaces, but a WAN-classified interface with no peer in the input gets **its own** gray `Dummy_RT_<n>` (one per interface, reason "WAN-classified interface ... with no peer in the input"), instead of a link to the cloud;
+  - requirement F (`ensure_full_connectivity()`) does nothing, because there is nothing to connect to: components that were only joined through the cloud stay separate areas (`assume_fully_connected` is read only when the cloud is on);
+  - no `wan_wp_` area exists, so `build_area_layout()` emits no waypoint row and `compute_area_components()` receives an empty waypoint set.
+- `wan_cloud_waypoint: true` restores the former behaviour exactly (cloud, F links, top-row `wan_wp_`).
+- Overlay modes are unaffected: the SD-WAN Service VPN and L3VPN VRF clouds live in their own `<lab>-wan_wp_` areas, built by the overlay, not from the underlay cloud.
+- `Input_data/sample1/`: the cloud and its six F links go away (`devices=20 l1_links=22` → `devices=19 l1_links=16`); no interface there scores as WAN without a peer, so no new `Dummy_RT` appears. Underlay and overlay scripts were run on the offline engine without an error.
 
 ---
 
