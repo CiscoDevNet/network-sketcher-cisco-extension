@@ -119,8 +119,8 @@ from . import layout
 from .config_parser import AclDefinition, IPv4Addr, IPv6Addr, ParsedConfig, ParsedInterface
 from .neighbor_parser import NeighborEntry, canonical_port_name, hostname_from_device_id
 from .ns_model import (
-    NSDevice, NSIPAssignment, NSL1Link, NSL2Segment, NSModel,
-    NSPortChannel, NSSubInterface, NSVirtualPort, build_area_layout,
+    AMBIGUOUS_PORT_TOKENS, NSDevice, NSIPAssignment, NSL1Link, NSL2Segment, NSModel,
+    KNOWN_PORT_TYPES, NSPortChannel, NSSubInterface, NSVirtualPort, build_area_layout,
     normalise_port_name,
 )
 from . import stencil_mapper as sten
@@ -2979,6 +2979,78 @@ def _resolve_neighbor_local(
     return local, None
 
 
+_PORT_TOKEN = re.compile(r"^([A-Za-z]+)(?=\d)")
+
+
+def _ios_xr_numbering(number: str) -> bool:
+    """IOS-XR names physical ports rack/slot/instance/port: four or more parts."""
+    return len(number.split(".")[0].split("/")) >= 4
+
+
+def _neighbor_port(
+    raw: str, parsed: Optional[ParsedConfig],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Port name to draw for a CDP/LLDP port, and how an ambiguous name was read.
+
+    Returns ``(name, inference)``. ``name`` is None when the port cannot be
+    tied to one interface, and ``inference`` explains a guess made without
+    the device's config.
+
+    A listed type (``Ten 1/0/9``, ``Tw1/0/3``) is normalised as before.
+    ``Fi``, ``Two`` and ``F`` name different types on different platforms
+    (``AMBIGUOUS_PORT_TOKENS``). With the device's config they are the one
+    candidate interface with the same number, otherwise the type of the
+    device's OS; two candidates, or an OS without that token, give None.
+    Without the config (a neighbor that is not in the input) the number
+    decides: four or more parts is IOS-XR naming. Another short unlisted
+    abbreviation is matched against the device's interfaces by prefix. An
+    unlisted full type name (``Cellular0/1/0``) is kept.
+    """
+    name = canonical_port_name(raw)
+    kind, _, number = name.partition(" ")
+    if not number:
+        return name, None
+    token = _PORT_TOKEN.match(re.sub(r"\s+", "", raw or ""))
+    choices = AMBIGUOUS_PORT_TOKENS.get(token.group(1).lower()) if token else None
+    if not choices and kind in KNOWN_PORT_TYPES:
+        return name, None
+    if choices:
+        if parsed is None:
+            family = "iosxr" if _ios_xr_numbering(number) else "iosxe"
+            if family not in choices:
+                return name, None
+            guess = f"{choices[family]} {number}"
+            if guess == name:
+                return name, None
+            numbering = "IOS-XR" if family == "iosxr" else "IOS/IOS-XE"
+            return guess, f"{token.group(1)} {number} read as {guess} ({numbering} numbering)"
+        types = set(choices.values())
+        matches = [
+            port for port in {normalise_port_name(iface) for iface in parsed.interfaces}
+            if port.partition(" ")[2] == number and port.partition(" ")[0] in types
+        ]
+        if len(matches) == 1:
+            return matches[0], None
+        if matches:
+            return None, None
+        by_os = choices.get((parsed.os_family or "").lower())
+        return (f"{by_os} {number}", None) if by_os else (None, None)
+    if parsed is None:
+        return name, None
+    ports = {normalise_port_name(iface) for iface in parsed.interfaces}
+    if name in ports:
+        return name, None
+    matches = [
+        port for port in ports
+        if port.partition(" ")[2] == number and port.lower().startswith(kind.lower())
+    ]
+    if len(matches) == 1:
+        return matches[0], None
+    if not matches and len(kind) > 3:
+        return name, None
+    return None, None
+
+
 def neighbor_covered_devices(
     entries: List[NeighborEntry],
     configs: Dict[str, ParsedConfig],
@@ -3068,6 +3140,25 @@ def apply_neighbor_links(
             continue
 
         remote = lookup(entry.remote_name)
+        resolved_local, _inferred = _neighbor_port(entry.local_port, configs[local])
+        resolved_remote, inferred = _neighbor_port(
+            entry.remote_port, configs[remote] if remote is not None else None,
+        )
+        if resolved_local is None or resolved_remote is None:
+            device, port = (local, entry.local_port) if resolved_local is None else (remote, entry.remote_port)
+            rows.append((
+                entry.protocol.upper(),
+                f"port {port} matches no single interface on {device}, not drawn: "
+                f"{local} {local_port} -- {remote_label} {remote_port}",
+            ))
+            continue
+        local_port, remote_port = resolved_local, resolved_remote
+        if inferred:
+            rows.append((
+                "note",
+                f"remote port {inferred} on {local} {local_port}; "
+                f"{remote_label} is not in the input",
+            ))
         grouped[(local, local_port)].append({
             "protocol": entry.protocol,
             "remote": remote or entry.remote_name,

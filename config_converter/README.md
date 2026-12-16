@@ -119,6 +119,40 @@ Rules that follow from the table:
   not use the interface argument; it reads the rows of the output as they are.
 - A prompt hostname may start with a digit (`1stfloor-sw#`). It must contain
   at least one letter, so `10.0.0.1#` is not a prompt.
+- Port names in the table may be full (`TenGigabitEthernet1/0/1`,
+  `FiftyGigE1/0/35`, `TwoHundredGigE0/0/0/1`, `EightHundredGigE0/0/0/13`,
+  `Serial0/0/0`), short (`Te1/0/1`, `Eth1/1`, IOS-XE `Tw1/0/1`, `Twe1/1/1`,
+  `Fif1/0/35`, `Fou1/0/27`, `Ap1/0/1`, IOS-XR `TF0/0/0/1`, `TH0/0/0/1`,
+  `FH0/0/0/1`, `EH0/0/0/1`), or the three-letter form of the IOS summary
+  table (`Fas 0/1`, `Gig 1/1`, `Ten 1/0/9`, `Two 1/0/1`, `Fiv 1/0/2`,
+  `App 1/0/1`, `Twe 1/0/1`, `For 1/1/1`, `Fif 1/0/1`, `Hun 1/0/49`,
+  `Fou 0/0/0/1`, `Eig 0/0/0/1`, `Ser 0/0/0`). `Tw` is TwoGigabitEthernet
+  (IOS-XE writes 25G as `Twe`), and `Ap` is AppGigabitEthernet.
+- Three short names mean different types on different platforms. `Fi` is
+  FiveGigabitEthernet on IOS-XE and FiftyGigE on IOS-XR. `Two` in an IOS CDP
+  summary is TwoGigabitEthernet, but TwoHundredGigE when the port belongs to
+  an IOS-XR device. Early IOS-XR 7 releases write FourHundredGigE as `F`.
+  These are resolved from the device that owns the port: first the one
+  interface of its running-config with a matching type and the same number,
+  then the device's OS. When neither decides (two matching interfaces, or an
+  OS that does not use the name), the row is not drawn and `config_report.md`
+  says why. When the neighbor is not in the input, its port only labels the
+  gray placeholder, so the row is still drawn: a number with four or more
+  parts (`0/0/0/1`) is read as IOS-XR naming, and the reading is listed as a
+  `note` row in `config_report.md`.
+- IOS-XR `Mg0/RP0/CPU0/0` is the `MgmtEth` management port, so the row is
+  reported as a management row.
+- In `show cdp neighbors detail` and `show lldp neighbors detail`, an entry
+  ends at its dashed line, the next `Device ID:` or `Chassis id:`, or the end
+  of the output. The neighbor name is read from `System Name:` (or
+  `Device ID:`) anywhere in the entry, so the IOS-XE and IOS-XR layout, where
+  `System Name:` comes after `Port id:`, is credited to the right port. The
+  local port is read from `Interface:` (CDP), `Local Intf:` (IOS / IOS-XE),
+  `Local Interface:` (IOS-XR) or `Local Port id:` (NX-OS, which prints it
+  after `Port id:`).
+- The first column of a row is the device ID, even when it looks like a port
+  (`App01`, `TF1`). A row whose ports cannot be read is listed in
+  `config_report.md` as ignored, and the rows after it keep their own device.
 
 Known gap: the British spelling `show lldp neighbours` is not read. Cisco CLI
 does not accept it, so it does not appear in a captured session. Change it to
@@ -371,6 +405,38 @@ these automatically:
   used to be skipped without a message), `do show cdp neighbors` is read, and
   a prompt hostname may start with a digit. A skipped input file is now
   reported with its reason.
+- **Fix: three-letter port names in the IOS CDP summary table** (`Ten 1/0/9`,
+  `For 1/1/1`, `Hun 1/0/49`, `Fou 0/0/0/1`, `Fas 0/1`) are read. A row with
+  such a local port used to be dropped, so 10G uplinks of IOS switches were
+  missing from the drawing. `Two`, `Fiv`, `App` and IOS-XR `TF` are read too.
+- **Fix: 25G-800G, Serial and IOS-XR management port names in neighbor
+  tables.** Rows with `Ser 0/0/0`, `Fif1/0/35`, `TH0/0/0/1`, `EH0/0/0/13`,
+  `Eig`, `F0/0/0/1`, or a full `FiftyGigE` / `TwoHundredGigE` /
+  `EightHundredGigE` / `Serial` name (for example in the NX-OS CDP Port ID
+  column) used to be dropped as unreadable. `Tw` is now always
+  TwoGigabitEthernet and `Ap` AppGigabitEthernet. `Fi`, `Two` and `F` are
+  resolved from the running-config, then the OS, then the number shape, so
+  `Fi` on IOS-XR is FiftyGigE and `Two 0/0/0/1` on an IOS-XR neighbor is
+  TwoHundredGigE (before, `Two` was always TwoGigabitEthernet). An IOS-XR
+  `Mg0/RP0/CPU0/0` row is reported as management instead of unreadable.
+  `FiftyGigE`, `TwoHundredGigE` and `EightHundredGigE` interfaces are physical
+  ports in the config (VLANs and port-channel or bundle membership apply).
+- **Fix: LLDP detail output is credited to the right neighbor.** In IOS-XE
+  `show lldp neighbors detail`, `System Name:` comes after `Port id:`, and
+  each port used to be given the previous entry's neighbor name (the first
+  entry was dropped). IOS-XR `Local Interface:` and NX-OS `Local Port id:`
+  entries were dropped. An entry is now read as a whole block. CDP detail is
+  read as before.
+- **Fix: mGig ports no longer stop every L1 link.** `TwoGigabitEthernet`,
+  `FiveGigabitEthernet` and `AppGigabitEthernet` were written without the
+  space (`TwoGigabitEthernet1/0/1`), and Network Sketcher rejects the whole
+  `add l1_link_bulk` batch for one such name. They are now spaced and treated
+  as physical ports (VLANs and port-channel membership apply), and so is
+  `FourHundredGigE`. Any other interface type that is not listed keeps its
+  spelling and gets the space (`Cellular 0/1/0`).
+- **Neighbor rows that cannot be read are reported.** They are listed in
+  `config_report.md`. Before, such a row was dropped without a message, and a
+  wrapped row after it could be credited to the wrong device.
 
 ### Untagged (native) VLAN notation
 

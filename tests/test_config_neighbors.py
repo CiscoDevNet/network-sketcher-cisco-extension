@@ -17,11 +17,13 @@ from config_converter.src.convert import (
 )
 from config_converter.src.neighbor_parser import (
     _split_prompt,
+    canonical_port_name,
     classify_neighbor_command,
     extract_neighbor_entries,
     extract_neighbor_entries_from_map,
     split_show_only_texts,
 )
+from config_converter.src.ns_command_builder import build_command_script
 from config_converter.src.ns_model import normalise_port_name
 from config_converter.src.topology_mapper import build_model
 
@@ -636,6 +638,656 @@ class CommandAndPromptTests(unittest.TestCase):
             ("1stfloor-sw", "GigabitEthernet 0/1", "2ndfloor-sw", "GigabitEthernet 0/1"),
             _endpoints(model),
         )
+
+
+_IOS_SUMMARY = """show cdp neighbors
+Capability Codes: R - Router, T - Trans Bridge, B - Source Route Bridge
+                  S - Switch, H - Host, I - IGMP, r - Repeater, P - Phone,
+                  D - Remote, C - CVTA, M - Two-port Mac Relay
+
+Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID
+DIST-B.example.com
+                 Ten 1/0/9         156              S I   WS-C3850  Ten 1/1/2
+EDGE-C(LABSERIAL)
+                 Fas 0/1           171             R S I  ISR4451   Eth 1/7
+CORE-D.example.com
+                 For 1/1/1         143             R S I  C9500-24Q For 1/1/2
+SPINE-E
+                 Hun 1/0/49        137             R S I  C9500-32C Hun 1/0/50
+
+Total entries displayed: 4
+"""
+
+
+class ThreeLetterAbbreviationTests(unittest.TestCase):
+    """IOS summary tables abbreviate ports to three letters (``Ten 1/0/9``)."""
+
+    def test_three_letter_ports_are_normalised(self):
+        self.assertEqual(normalise_port_name("Ten1/0/9"), "TenGigabitEthernet 1/0/9")
+        self.assertEqual(normalise_port_name("For1/1/1"), "FortyGigabitEthernet 1/1/1")
+        self.assertEqual(normalise_port_name("Hun1/0/49"), "HundredGigE 1/0/49")
+        self.assertEqual(normalise_port_name("Fou0/0/0/1"), "FourHundredGigE 0/0/0/1")
+        self.assertEqual(canonical_port_name("Ten 2/3"), "TenGigabitEthernet 2/3")
+        self.assertEqual(canonical_port_name("Fas 0/1"), "FastEthernet 0/1")
+
+    def test_summary_rows_with_three_letter_ports_are_read(self):
+        entries, notes = extract_neighbor_entries(_IOS_SUMMARY, "dist-a")
+        self.assertEqual(notes, [])
+        found = {
+            (e.remote_name, canonical_port_name(e.local_port), canonical_port_name(e.remote_port))
+            for e in entries
+        }
+        self.assertEqual(found, {
+            ("DIST-B", "TenGigabitEthernet 1/0/9", "TenGigabitEthernet 1/1/2"),
+            ("EDGE-C", "FastEthernet 0/1", "Ethernet 1/7"),
+            ("CORE-D", "FortyGigabitEthernet 1/1/1", "FortyGigabitEthernet 1/1/2"),
+            ("SPINE-E", "HundredGigE 1/0/49", "HundredGigE 1/0/50"),
+        })
+
+    def test_ten_gig_link_between_input_devices(self):
+        table = (
+            "show cdp neighbors\n"
+            "Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID\n"
+            "{peer}.example.com\n"
+            "                 Ten 1/0/9         156              S I   WS-C3850  Ten 1/0/9\n"
+        )
+        texts = {
+            "dist-a": "hostname DIST-A\ninterface TenGigabitEthernet1/0/9\n" + table.format(peer="DIST-B"),
+            "dist-b": "hostname DIST-B\ninterface TenGigabitEthernet1/0/9\n" + table.format(peer="DIST-A"),
+        }
+        model, report, _parsed = _build(texts)
+        self.assertEqual(
+            [(lk.a_device, lk.a_port, lk.b_device, lk.b_port) for lk in model.l1_links
+             if {lk.a_device, lk.b_device} == {"DIST-A", "DIST-B"}],
+            [("DIST-A", "TenGigabitEthernet 1/0/9", "DIST-B", "TenGigabitEthernet 1/0/9")],
+        )
+        self.assertFalse(any(name.startswith("Dummy_") for name in model.devices))
+        self.assertEqual(report.neighbor_l1_links, 1)
+
+
+_SUMMARY_HEADER = "Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID"
+
+
+class MultiGigPortTests(unittest.TestCase):
+    """mGig and unlisted port types keep a space between type and number."""
+
+    def test_mgig_and_unlisted_types_are_spaced(self):
+        cases = {
+            "TwoGigabitEthernet1/0/1": "TwoGigabitEthernet 1/0/1",
+            "FiveGigabitEthernet1/0/2": "FiveGigabitEthernet 1/0/2",
+            "AppGigabitEthernet1/0/1": "AppGigabitEthernet 1/0/1",
+            "Two1/0/1": "TwoGigabitEthernet 1/0/1",
+            "Fiv1/0/2": "FiveGigabitEthernet 1/0/2",
+            "App1/0/1": "AppGigabitEthernet 1/0/1",
+            "TF0/0/0/1": "TwentyFiveGigE 0/0/0/1",
+            "Cellular0/1/0": "Cellular 0/1/0",
+            "Cellular 0/1/0": "Cellular 0/1/0",
+            "Null0": "Null 0",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(normalise_port_name(raw), expected, raw)
+
+    def test_mgig_interfaces_are_physical(self):
+        parsed = parse_all({"a": (
+            "hostname SW-A\ninterface TwoGigabitEthernet1/0/1\n"
+            "interface FiveGigabitEthernet1/0/2\ninterface FourHundredGigE0/0/0/1\n"
+        )})
+        kinds = {name: iface.kind for name, iface in parsed["SW-A"].interfaces.items()}
+        self.assertEqual(set(kinds.values()), {"physical"})
+
+    def test_mgig_subnet_link_has_spaced_port_names(self):
+        texts = {
+            "a": ("hostname SW-A\ninterface TwoGigabitEthernet1/0/1\n no switchport\n"
+                  " ip address 10.0.0.1 255.255.255.252\n"),
+            "b": ("hostname SW-B\ninterface FiveGigabitEthernet1/0/1\n no switchport\n"
+                  " ip address 10.0.0.2 255.255.255.252\n"),
+        }
+        model, _report, _parsed = _build(texts)
+        self.assertIn(
+            ("SW-A", "TwoGigabitEthernet 1/0/1", "SW-B", "FiveGigabitEthernet 1/0/1"),
+            _endpoints(model),
+        )
+        script = build_command_script(model).text()
+        self.assertNotIn("TwoGigabitEthernet1/0/1", script)
+        self.assertNotIn("FiveGigabitEthernet1/0/1", script)
+
+
+class UnreadRowTests(unittest.TestCase):
+    """A row whose ports cannot be read is reported and does not shift the table."""
+
+    def test_unread_row_is_reported_and_next_row_keeps_its_device(self):
+        text = (
+            "SW1#show cdp neighbors\n"
+            f"{_SUMMARY_HEADER}\n"
+            "SW3              Cel 0/1/0         120        R S I       ISR4451   Cel 0/1/0\n"
+            "DEV4\n"
+            "                 Gig 1/0/4         120        R S I       ISR4451   Gig 0/1\n"
+        )
+        entries, notes = extract_neighbor_entries(text, "sw1")
+        self.assertEqual([(e.remote_name, e.local_port) for e in entries], [("DEV4", "Gig 1/0/4")])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("ports could not be read", notes[0])
+        self.assertIn("SW3", notes[0])
+
+    def test_row_with_one_readable_port_is_reported(self):
+        text = (
+            "SW1#show cdp neighbors\n"
+            f"{_SUMMARY_HEADER}\n"
+            "AP9              Wl 0/1/0          120        T B I       AIR-AP    Gig 0\n"
+        )
+        entries, notes = extract_neighbor_entries(text, "sw1")
+        self.assertEqual(entries, [])
+        self.assertEqual(len(notes), 1)
+
+    def test_detail_entry_without_port_id_is_reported(self):
+        text = (
+            "SW1#show cdp neighbors detail\n"
+            "Device ID: SW2\n"
+            "Interface: GigabitEthernet0/1\n"
+        )
+        entries, notes = extract_neighbor_entries(text, "sw1")
+        self.assertEqual(entries, [])
+        self.assertTrue(any("Port ID ?" in note for note in notes))
+
+    def test_unread_rows_reach_the_report(self):
+        texts = {
+            "sw1": (
+                "hostname SW1\ninterface GigabitEthernet1/0/4\n"
+                "SW1#show cdp neighbors\n"
+                f"{_SUMMARY_HEADER}\n"
+                "SW3              Cel 0/1/0         120        R S I       ISR4451   Cel 0/1/0\n"
+            ),
+        }
+        _model, report, _parsed = _build(texts)
+        self.assertTrue(any(
+            src == "ignored" and "could not be read" in detail for src, detail in report.neighbor_rows
+        ))
+
+
+class DeviceIdColumnTests(unittest.TestCase):
+    """A device ID that looks like a port name is not read as the local port."""
+
+    def test_port_like_device_ids(self):
+        text = (
+            "SW1#show cdp neighbors\n"
+            f"{_SUMMARY_HEADER}\n"
+            "App01            Gig 1/0/1         120        R S I       ISR4451   Gig 0/1\n"
+            "TF1              Gig 1/0/2         120        R S I       ISR4451   Gig 0/2\n"
+            "core-Te1.lab     Gig 1/0/3         120        R S I       ISR4451   Gig 0/3\n"
+        )
+        entries, notes = extract_neighbor_entries(text, "sw1")
+        self.assertEqual(notes, [])
+        self.assertEqual(
+            [(e.remote_name, e.local_port, e.remote_port) for e in entries],
+            [("App01", "Gig 1/0/1", "Gig 0/1"),
+             ("TF1", "Gig 1/0/2", "Gig 0/2"),
+             ("core-Te1", "Gig 1/0/3", "Gig 0/3")],
+        )
+
+
+class MoreAbbreviationTests(unittest.TestCase):
+    """``Two`` / ``Fiv`` / ``App`` in CDP, ``TF`` in IOS-XR LLDP."""
+
+    def test_cdp_and_xr_abbreviations(self):
+        text = (
+            "SW1#show cdp neighbors\n"
+            f"{_SUMMARY_HEADER}\n"
+            "AP1              Two 1/0/1         120        T B I       C9130AXI- Gig 0\n"
+            "SW2              Fiv 1/0/2         120        S I         C9300-48U Fiv 1/0/2\n"
+            "RP/0/RP0/CPU0:R0#show lldp neighbors\n"
+            "Device ID       Local Intf               Hold-time  Capability      Port ID\n"
+            "R1              TF0/0/0/1                120        R               TF0/0/0/2\n"
+        )
+        entries, notes = extract_neighbor_entries(text, "sw1")
+        self.assertEqual(notes, [])
+        found = {
+            (e.remote_name, canonical_port_name(e.local_port), canonical_port_name(e.remote_port))
+            for e in entries
+        }
+        self.assertEqual(found, {
+            ("AP1", "TwoGigabitEthernet 1/0/1", "GigabitEthernet 0"),
+            ("SW2", "FiveGigabitEthernet 1/0/2", "FiveGigabitEthernet 1/0/2"),
+            ("R1", "TwentyFiveGigE 0/0/0/1", "TwentyFiveGigE 0/0/0/2"),
+        })
+
+
+def _lldp_pair(sw1_extra: str = "") -> dict:
+    """SW1 lists SW2 on ``Tw1/0/3`` and an unknown AP on ``Fi1/0/4`` in LLDP."""
+    return {
+        "sw1": (
+            "hostname SW1\ninterface TwoGigabitEthernet1/0/3\n"
+            "interface FiveGigabitEthernet1/0/4\n" + sw1_extra +
+            "SW1#show lldp neighbors\n"
+            "Device ID           Local Intf     Hold-time  Capability      Port ID\n"
+            "SW2                 Tw1/0/3        120        B,R             Tw1/0/3\n"
+            "AP7                 Fi1/0/4        120        B               Gi0\n"
+        ),
+        "sw2": "hostname SW2\ninterface TwoGigabitEthernet1/0/3\n",
+    }
+
+
+class ConfigMatchedAbbreviationTests(unittest.TestCase):
+    """``Tw`` is TwoGigabitEthernet; ``Fi`` and ``F`` are resolved per device."""
+
+    def test_unique_match_is_drawn_with_the_config_name(self):
+        model, _report, _parsed = _build(_lldp_pair())
+        ends = _endpoints(model)
+        self.assertIn(("SW1", "TwoGigabitEthernet 1/0/3", "SW2", "TwoGigabitEthernet 1/0/3"), ends)
+        self.assertTrue(any(
+            e[0] == "SW1" and e[1] == "FiveGigabitEthernet 1/0/4" and e[2].startswith("Dummy_RT_")
+            for e in ends
+        ))
+
+    def test_tw_is_two_gig_next_to_a_twenty_five_gig_port(self):
+        model, _report, _parsed = _build(_lldp_pair("interface TwentyFiveGigE1/0/3\n"))
+        self.assertIn(
+            ("SW1", "TwoGigabitEthernet 1/0/3", "SW2", "TwoGigabitEthernet 1/0/3"),
+            _endpoints(model),
+        )
+
+    def test_fi_with_two_candidates_is_reported_not_drawn(self):
+        model, report, _parsed = _build(_lldp_pair("interface FiftyGigE1/0/4\n"))
+        self.assertFalse(any(
+            e[0] == "SW1" and e[2].startswith("Dummy_RT_") for e in _endpoints(model)
+        ))
+        self.assertTrue(any(
+            "Fi1/0/4 matches no single interface on SW1" in detail
+            for _src, detail in report.neighbor_rows
+        ))
+
+    def test_peer_os_without_the_token_is_reported_not_drawn(self):
+        texts = _lldp_pair()
+        texts["sw1"] += "SW2                 Gi1/0/5        120        B,R             F0/0/0/3\n"
+        texts["sw2"] = "hostname SW2\ninterface GigabitEthernet1/0/3\n"
+        model, report, _parsed = _build(texts)
+        self.assertFalse(any(
+            "GigabitEthernet 1/0/5" in (link.a_port, link.b_port) for link in model.l1_links
+        ))
+        self.assertTrue(any(
+            "port F0/0/0/3 matches no single interface on SW2" in detail
+            for _src, detail in report.neighbor_rows
+        ))
+
+
+class HighSpeedPortNameTests(unittest.TestCase):
+    """25G-800G, Serial and IOS-XR ``Mg`` names in configs and neighbor tables."""
+
+    def test_names_and_abbreviations_are_normalised(self):
+        cases = {
+            "Twe1/1/1": "TwentyFiveGigE 1/1/1",
+            "TF0/0/0/24": "TwentyFiveGigE 0/0/0/24",
+            "TwentyFiveGigabitEthernet1/0/1": "TwentyFiveGigE 1/0/1",
+            "Tw1/0/1": "TwoGigabitEthernet 1/0/1",
+            "Two1/0/1": "TwoGigabitEthernet 1/0/1",
+            "Fif1/0/35": "FiftyGigE 1/0/35",
+            "FiftyGigE1/0/35": "FiftyGigE 1/0/35",
+            "FiftyGigabitEthernet1/0/35": "FiftyGigE 1/0/35",
+            "TH0/0/0/1": "TwoHundredGigE 0/0/0/1",
+            "TwoHundredGigE0/0/0/1": "TwoHundredGigE 0/0/0/1",
+            "Fou1/0/27": "FourHundredGigE 1/0/27",
+            "FH0/0/0/0": "FourHundredGigE 0/0/0/0",
+            "FourHundredGig1/0/31": "FourHundredGigE 1/0/31",
+            "EH0/0/0/13": "EightHundredGigE 0/0/0/13",
+            "Eig0/0/0/13": "EightHundredGigE 0/0/0/13",
+            "EightHundredGigE0/0/0/13": "EightHundredGigE 0/0/0/13",
+            "HundredGigabitEthernet1/0/1": "HundredGigE 1/0/1",
+            "Ap1/0/1": "AppGigabitEthernet 1/0/1",
+            "Ser0/0/0": "Serial 0/0/0",
+            "Mg0/RP0/CPU0/0": "MgmtEth 0/0/0/0",
+            "Fi1/0/4": "Fi 1/0/4",
+            "F0/0/0/1": "F 0/0/0/1",
+            "Te1/1": "TenGigabitEthernet 1/1",
+            "mgmt0": "mgmt 0",
+            "Po10": "Port-channel 10",
+            "BE100": "Bundle-Ether 100",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(normalise_port_name(raw), expected, raw)
+        self.assertEqual(canonical_port_name("Fif 1/0/35"), "FiftyGigE 1/0/35")
+        self.assertEqual(canonical_port_name("Eig 0/0/0/13"), "EightHundredGigE 0/0/0/13")
+
+    def test_high_speed_interfaces_are_physical(self):
+        parsed = parse_all({"a": (
+            "hostname R-A\ninterface FiftyGigE1/0/35\ninterface TwoHundredGigE0/0/0/1\n"
+            "interface EightHundredGigE0/0/0/13\ninterface FourHundredGigE1/0/27\n"
+        )})
+        kinds = {name: iface.kind for name, iface in parsed["R-A"].interfaces.items()}
+        self.assertEqual(set(kinds.values()), {"physical"})
+
+    def _found(self, text: str) -> set:
+        entries, notes = extract_neighbor_entries(text, "dev")
+        self.assertEqual(notes, [])
+        return {
+            (e.remote_name, canonical_port_name(e.local_port),
+             canonical_port_name(e.remote_port), e.management)
+            for e in entries
+        }
+
+    def test_ios_serial_and_ios_xe_fifty_gig_rows(self):
+        self.assertEqual(self._found(
+            "R2#show cdp neighbors\n"
+            f"{_SUMMARY_HEADER}\n"
+            "R1               Ser 0/0/0         152             R S I  CISCO1941 Ser 0/0/1\n"
+        ), {("R1", "Serial 0/0/0", "Serial 0/0/1", False)})
+        self.assertEqual(self._found(
+            "C9500X-A#show lldp neighbors\n"
+            "Device ID           Local Intf     Hold-time  Capability      Port ID\n"
+            "CORE-B              Fif1/0/35      120        B,R             Fif1/0/36\n"
+        ), {("CORE-B", "FiftyGigE 1/0/35", "FiftyGigE 1/0/36", False)})
+
+    def test_ios_xr_short_names_and_management_row(self):
+        self.assertEqual(self._found(
+            "RP/0/RP0/CPU0:PE1#show lldp neighbors\n"
+            "Device ID       Local Intf               Hold-time  Capability      Port ID\n"
+            "PE2             TH0/0/0/1                120        R               TH0/0/0/2\n"
+            "PE3             EH0/0/0/13               120        R               EH0/0/0/14\n"
+            "PE4             FH0/0/0/5                120        R               F0/0/0/6\n"
+            "OOB-SW          Mg0/RP0/CPU0/0           120        N/A             Gi1/0/48\n"
+        ), {
+            ("PE2", "TwoHundredGigE 0/0/0/1", "TwoHundredGigE 0/0/0/2", False),
+            ("PE3", "EightHundredGigE 0/0/0/13", "EightHundredGigE 0/0/0/14", False),
+            ("PE4", "FourHundredGigE 0/0/0/5", "F 0/0/0/6", False),
+            ("OOB-SW", "MgmtEth 0/0/0/0", "GigabitEthernet 1/0/48", True),
+        })
+
+    def test_nxos_cdp_with_full_peer_port_names(self):
+        self.assertEqual(self._found(
+            "N9K-A#show cdp neighbors\n"
+            "Device-ID              Local Intrfce  Hldtme Capability  Platform      Port ID\n"
+            "C9500X-A(LABSERIAL)    Eth1/1         170    R S I s     C9500X-28C8D  FiftyGigE1/0/35\n"
+            "XR-PE(LABSERIAL2)      Eth1/2         170    R           8201          TwoHundredGigE0/0/0/1\n"
+            "XR-PE8(LABSERIAL3)     Eth1/3         170    R           8122          EightHundredGigE0/0/0/13\n"
+        ), {
+            ("C9500X-A", "Ethernet 1/1", "FiftyGigE 1/0/35", False),
+            ("XR-PE", "Ethernet 1/2", "TwoHundredGigE 0/0/0/1", False),
+            ("XR-PE8", "Ethernet 1/3", "EightHundredGigE 0/0/0/13", False),
+        })
+
+    def test_ios_xr_management_row_is_reported_as_management(self):
+        texts = {
+            "pe1": (
+                "!! IOS XR Configuration 7.11.1\nhostname PE1\n"
+                "interface MgmtEth0/RP0/CPU0/0\n ipv4 address 192.0.2.10 255.255.255.0\n!\n"
+                "RP/0/RP0/CPU0:PE1#show lldp neighbors\n"
+                "Device ID       Local Intf               Hold-time  Capability      Port ID\n"
+                "OOB-SW          Mg0/RP0/CPU0/0           120        N/A             Gi1/0/48\n"
+            ),
+        }
+        model, report, _parsed = _build(texts)
+        self.assertEqual(report.neighbor_l1_links, 0)
+        self.assertTrue(any(
+            detail.startswith("management, not drawn: PE1 MgmtEth 0/0/0/0")
+            for _src, detail in report.neighbor_rows
+        ))
+        self.assertFalse(any("could not be read" in detail for _src, detail in report.neighbor_rows))
+
+
+_IOS_XE = "version 17.9\nhostname {host}\n"
+_IOS_XR = "!! IOS XR Configuration 7.11.1\nhostname {host}\n"
+
+
+class AmbiguousPortTests(unittest.TestCase):
+    """``Two`` / ``Fi`` / ``F`` follow the config, then the OS, then the number."""
+
+    def test_two_is_two_gig_locally_and_two_hundred_gig_on_an_ios_xr_peer(self):
+        texts = {
+            "sw1": (
+                _IOS_XE.format(host="SW1")
+                + "interface TwoGigabitEthernet1/0/4\ninterface FourHundredGigE1/0/27\n"
+                "SW1#show cdp neighbors\n"
+                f"{_SUMMARY_HEADER}\n"
+                "AP1              Two 1/0/4         120        R T         CW9164I-E Gig 0\n"
+                "PE1.example.com  Fou 1/0/27        120        R           8201      Two 0/0/0/1\n"
+                "PE2.example.com  Two 1/0/5         120        R           8201      Two 0/0/0/2\n"
+            ),
+            "pe1": _IOS_XR.format(host="PE1") + "interface TwoHundredGigE0/0/0/1\n!\n",
+            "pe2": _IOS_XR.format(host="PE2") + "interface HundredGigE0/0/0/9\n!\n",
+        }
+        model, _report, _parsed = _build(texts)
+        ends = _endpoints(model)
+        self.assertTrue(any(
+            e[:2] == ("SW1", "TwoGigabitEthernet 1/0/4") and e[2].startswith("Dummy_RT_")
+            for e in ends
+        ))
+        self.assertIn(("SW1", "FourHundredGigE 1/0/27", "PE1", "TwoHundredGigE 0/0/0/1"), ends)
+        self.assertIn(("SW1", "TwoGigabitEthernet 1/0/5", "PE2", "TwoHundredGigE 0/0/0/2"), ends)
+
+    def test_fi_is_five_gig_on_ios_xe_and_fifty_gig_on_ios_xr(self):
+        lldp = "Device ID           Local Intf     Hold-time  Capability      Port ID\n"
+        texts = {
+            "sw1": (
+                _IOS_XE.format(host="SW1") + "interface FiveGigabitEthernet1/0/4\n"
+                f"SW1#show lldp neighbors\n{lldp}"
+                "SW2                 Fi1/0/4        120        B,R             Fi1/0/6\n"
+            ),
+            "sw2": _IOS_XE.format(host="SW2") + "interface FiveGigabitEthernet1/0/6\n",
+            "r1": (
+                _IOS_XR.format(host="R1") + "interface FiftyGigE0/0/0/2\n!\n"
+                f"RP/0/RP0/CPU0:R1#show lldp neighbors\n{lldp}"
+                "R2                  Fi0/0/0/2      120        R               Fi0/0/0/3\n"
+            ),
+            "r2": _IOS_XR.format(host="R2") + "interface Loopback0\n!\n",
+        }
+        model, _report, _parsed = _build(texts)
+        ends = _endpoints(model)
+        self.assertIn(("SW1", "FiveGigabitEthernet 1/0/4", "SW2", "FiveGigabitEthernet 1/0/6"), ends)
+        self.assertIn(("R1", "FiftyGigE 0/0/0/2", "R2", "FiftyGigE 0/0/0/3"), ends)
+
+    def test_f_is_four_hundred_gig_on_ios_xr(self):
+        texts = {
+            "r1": (
+                _IOS_XR.format(host="R1") + "interface FourHundredGigE0/0/0/5\n!\n"
+                "RP/0/RP0/CPU0:R1#show lldp neighbors\n"
+                "Device ID       Local Intf               Hold-time  Capability      Port ID\n"
+                "R2              F0/0/0/5                 120        R               F0/0/0/6\n"
+            ),
+            "r2": _IOS_XR.format(host="R2") + "interface FourHundredGigE0/0/0/6\n!\n",
+        }
+        model, _report, _parsed = _build(texts)
+        self.assertIn(
+            ("R1", "FourHundredGigE 0/0/0/5", "R2", "FourHundredGigE 0/0/0/6"), _endpoints(model)
+        )
+
+    def test_remote_only_ambiguity_with_an_unknown_peer_is_drawn_and_noted(self):
+        texts = {
+            "sw1": (
+                _IOS_XE.format(host="SW1")
+                + "interface TenGigabitEthernet1/1/1\ninterface TenGigabitEthernet1/1/2\n"
+                "interface TenGigabitEthernet1/1/3\n"
+                "SW1#show lldp neighbors\n"
+                "Device ID           Local Intf     Hold-time  Capability      Port ID\n"
+                "XR-EDGE             Te1/1/1        120        R               Fi0/0/0/7\n"
+                "ACC-9               Te1/1/2        120        B,R             Fi1/0/9\n"
+                "SW1#show cdp neighbors\n"
+                f"{_SUMMARY_HEADER}\n"
+                "PE9              Ten 1/1/3         120        R           8201      Two 0/0/0/4\n"
+            ),
+        }
+        model, report, _parsed = _build(texts)
+        ends = _endpoints(model)
+        for port in ("TenGigabitEthernet 1/1/1", "TenGigabitEthernet 1/1/2", "TenGigabitEthernet 1/1/3"):
+            self.assertTrue(any(
+                e[:2] == ("SW1", port) and e[2].startswith("Dummy_RT_") for e in ends
+            ), port)
+        notes = [detail for src, detail in report.neighbor_rows if src == "note"]
+        joined = "\n".join(notes)
+        self.assertIn("Fi 0/0/0/7 read as FiftyGigE 0/0/0/7 (IOS-XR numbering)", joined)
+        self.assertIn("Fi 1/0/9 read as FiveGigabitEthernet 1/0/9 (IOS/IOS-XE numbering)", joined)
+        self.assertIn("Two 0/0/0/4 read as TwoHundredGigE 0/0/0/4 (IOS-XR numbering)", joined)
+        self.assertIn("XR-EDGE is not in the input", joined)
+
+
+_IOS_XE_LLDP_DETAIL = """SW1#show lldp neighbors detail
+Capability codes:
+    (R) Router, (B) Bridge, (T) Telephone, (C) DOCSIS Cable Device
+    (W) WLAN Access Point, (P) Repeater, (S) Station, (O) Other
+
+------------------------------------------------
+Local Intf: Te1/1/1
+Chassis id: 00a3.d14f.2c80
+Port id: Te1/0/49
+Port Description: uplink to sw1
+System Name: dist-sw01.example.com
+
+System Description:
+Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.4a
+
+Time remaining: 101 seconds
+System Capabilities: B,R
+Enabled Capabilities: B,R
+Management Addresses:
+    IP: 192.0.2.21
+Auto Negotiation - not supported
+
+------------------------------------------------
+Local Intf: Te1/1/2
+Chassis id: 00a3.d14f.2c81
+Port id: Te1/0/50
+Port Description: uplink to sw1
+System Name: dist-sw02.example.com
+
+Time remaining: 99 seconds
+Management Addresses:
+    IP: 192.0.2.22
+
+Total entries displayed: 2
+"""
+
+_IOS_XR_LLDP_DETAIL = """RP/0/RP0/CPU0:PE1#show lldp neighbors detail
+Capability codes:
+        (R) Router, (B) Bridge, (T) Telephone, (C) DOCSIS Cable Device
+        (W) WLAN Access Point, (P) Repeater, (S) Station, (O) Other
+
+------------------------------------------------
+Local Interface: HundredGigE0/0/0/8
+Chassis id: 0026.9815.c3e6
+Port id: Hu0/0/0/9
+Port Description: HundredGigE0/0/0/9
+System Name: PE2
+
+System Description:
+Cisco IOS XR Software, Version 7.11.1
+
+Time remaining: 102 seconds
+Hold Time: 120 seconds
+Management Addresses:
+  IPv4 address: 192.0.2.2
+
+------------------------------------------------
+Local Interface: FourHundredGigE0/0/0/1
+Chassis id: 0026.9815.c3e7
+Port id: FH0/0/0/2
+Port Description: FourHundredGigE0/0/0/2
+System Name: PE3
+
+Total entries displayed: 2
+"""
+
+_NXOS_LLDP_DETAIL = """N9K-A# show lldp neighbors detail
+Capability codes:
+  (R) Router, (B) Bridge, (T) Telephone, (C) DOCSIS Cable Device
+  (W) WLAN Access Point, (P) Repeater, (S) Station, (O) Other
+Device ID            Local Intf      Hold-time  Capability  Port ID
+
+Chassis id: 5254.0007.b7e4
+Port id: Ethernet1/1
+Local Port id: Eth1/1
+Port Description: peer link
+System Name: N9K-B.example.com
+System Description: Cisco Nexus Operating System (NX-OS) Software 10.3(3)
+Time remaining: 112 seconds
+Management Address: 192.0.2.31
+Vlan ID: 1
+
+Chassis id: 001e.7a2a.3900
+Port id: Gi4
+Local Port id: Eth1/3
+Port Description: L3 link to n9k-a
+System Name: rtr01.example.com
+System Description: Cisco IOS Software [Gibraltar], Virtual XE Software, Version 16.11.1b
+Time remaining: 109 seconds
+Management Address: 192.0.2.32
+Vlan ID: not advertised
+
+Chassis id: 0000.0c00.0001
+Port id: Gi1/0/37
+Local Port id: mgmt0
+Port Description: oob
+System Name: oob-sw.example.com
+Management Address: 192.0.2.33
+
+Total entries displayed: 3
+"""
+
+_NXOS_CDP_DETAIL = """N9K-A# show cdp neighbors detail
+----------------------------------------
+Device ID:N9K-B(LABSERIAL)
+System Name: N9K-B
+
+Interface address(es):
+    IPv4 Address: 192.0.2.31
+Platform: N9K-C93180YC-EX, Capabilities: Router Switch IGMP Filtering Supports-STP-Dispute
+Interface: Ethernet1/49, Port ID (outgoing port): Ethernet1/50
+Holdtime: 128 sec
+----------------------------------------
+Device ID:N9K-C(LABSERIAL2)
+System Name: N9K-C
+
+Platform: N9K-C93180YC-EX, Capabilities: Router Switch IGMP Filtering Supports-STP-Dispute
+Interface: Ethernet1/51, Port ID (outgoing port): Ethernet1/52
+Holdtime: 140 sec
+"""
+
+
+class LldpDetailTests(unittest.TestCase):
+    """A detail entry is finished at the end of its block, so names follow their ports."""
+
+    def _found(self, text: str) -> list:
+        entries, notes = extract_neighbor_entries(text, "dev")
+        self.assertEqual(notes, [])
+        return [(e.local_port, e.remote_name, e.remote_port, e.management) for e in entries]
+
+    def test_ios_xe_system_name_after_port_id(self):
+        self.assertEqual(self._found(_IOS_XE_LLDP_DETAIL), [
+            ("Te1/1/1", "dist-sw01", "Te1/0/49", False),
+            ("Te1/1/2", "dist-sw02", "Te1/0/50", False),
+        ])
+
+    def test_ios_xr_local_interface_label(self):
+        entries, _notes = extract_neighbor_entries(_IOS_XR_LLDP_DETAIL, "pe1")
+        self.assertTrue(all(e.local_prompt == "PE1" for e in entries))
+        self.assertEqual(self._found(_IOS_XR_LLDP_DETAIL), [
+            ("HundredGigE0/0/0/8", "PE2", "Hu0/0/0/9", False),
+            ("FourHundredGigE0/0/0/1", "PE3", "FH0/0/0/2", False),
+        ])
+
+    def test_nxos_port_id_before_local_port_id(self):
+        self.assertEqual(self._found(_NXOS_LLDP_DETAIL), [
+            ("Eth1/1", "N9K-B", "Ethernet1/1", False),
+            ("Eth1/3", "rtr01", "Gi4", False),
+            ("mgmt0", "oob-sw", "Gi1/0/37", True),
+        ])
+
+    def test_nxos_cdp_detail_with_system_name(self):
+        self.assertEqual(self._found(_NXOS_CDP_DETAIL), [
+            ("Ethernet1/49", "N9K-B", "Ethernet1/50", False),
+            ("Ethernet1/51", "N9K-C", "Ethernet1/52", False),
+        ])
+
+    def test_ios_xe_detail_links_each_port_to_its_own_neighbor(self):
+        texts = {
+            "sw1": (
+                "hostname SW1\ninterface TenGigabitEthernet1/1/1\ninterface TenGigabitEthernet1/1/2\n"
+                + _IOS_XE_LLDP_DETAIL
+            ),
+            "dist-sw01": "hostname dist-sw01\ninterface TenGigabitEthernet1/0/49\n",
+            "dist-sw02": "hostname dist-sw02\ninterface TenGigabitEthernet1/0/50\n",
+        }
+        model, report, _parsed = _build(texts)
+        ends = _endpoints(model)
+        self.assertIn(("SW1", "TenGigabitEthernet 1/1/1", "dist-sw01", "TenGigabitEthernet 1/0/49"), ends)
+        self.assertIn(("SW1", "TenGigabitEthernet 1/1/2", "dist-sw02", "TenGigabitEthernet 1/0/50"), ends)
+        self.assertEqual(report.neighbor_l1_links, 2)
 
 
 if __name__ == "__main__":

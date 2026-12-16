@@ -56,14 +56,25 @@ _INTERFACE_LABEL = re.compile(
     r"(?i)^Interface:\s*(?P<local>[^\s,]+).*?"
     r"Port ID(?:\s*\([^)]*\))?\s*:\s*(?P<remote>[^\s,]+)"
 )
-_IFACE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])("
-    r"FourHundredGigE|HundredGigE|TwentyFiveGigE|FortyGigabitEthernet|"
-    r"FortyGigE|TenGigabitEthernet|TenGigE|GigabitEthernet|FastEthernet|"
-    r"Ethernet|MgmtEth|Port-channel|Bundle-Ether|Management|"
-    r"mgmt|Twe|Gig|Gi|Te|Fa|Fo|Hu|Eth|Et|Po|BE|FH"
-    r")\s*(\d[\w./]*)"
+_LOCAL_LABEL = re.compile(
+    r"(?i)^(?:Interface|Local Intf|Local Interface|Local Port id):\s*([^\s,]+)"
 )
+_PORT_ID_LABEL = re.compile(r"(?i)^Port id(?:\s*\([^)]*\))?\s*:\s*([^\s,]+)")
+_CHASSIS_LABEL = re.compile(r"(?i)^Chassis id:")
+_DETAIL_SEPARATOR = re.compile(r"^-{3,}$")
+_IFACE = re.compile(
+    r"(?i)(?<!\S)(?:("
+    r"EightHundredGig(?:abitEthernet|E)|FourHundredGig(?:abitEthernet|E)?|"
+    r"TwoHundredGig(?:abitEthernet|E)|HundredGig(?:abitEthernet|E)|"
+    r"TwentyFiveGig(?:abitEthernet|E)|FiftyGig(?:abitEthernet|E)|"
+    r"FortyGigabitEthernet|FortyGigE|TenGigabitEthernet|TenGigE|TwoGigabitEthernet|"
+    r"FiveGigabitEthernet|AppGigabitEthernet|GigabitEthernet|FastEthernet|"
+    r"Ethernet|Serial|MgmtEth|Port-channel|Bundle-Ether|Management|"
+    r"mgmt|Twe|Ten|Two|Fiv|Fif|App|Fas|For|Hun|Fou|Gig|Eig|Ser|Mgm|"
+    r"Gi|Te|Tw|Fi|Ap|Fa|Fo|Hu|Eth|Et|Po|Se|BE|FH|TF|TH|EH|Mg"
+    r")\s*(\d[\w./]*)|F\d+(?:/\d+){3}[\w./]*)"
+)
+_PORT_NUMBER = re.compile(r"\d+/\d+")
 _MAC = re.compile(
     r"(?i)(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}"
 )
@@ -169,12 +180,13 @@ def canonical_port_name(raw: str) -> str:
 
 
 def _is_management(port: str) -> bool:
-    compact = re.sub(r"\s+", "", port or "").lower()
-    return compact.startswith("mgmt") or compact.startswith("management")
+    kind = canonical_port_name(port).partition(" ")[0]
+    return kind in ("mgmt", "Management", "MgmtEth")
 
 
 def _iface_spans(line: str) -> List[re.Match]:
-    return list(_IFACE.finditer(line))
+    """Port names on a table row. Column 0 is the device ID, never a port."""
+    return [match for match in _IFACE.finditer(line) if match.start() > 0]
 
 
 def _remote_is_mac(port: str) -> bool:
@@ -210,9 +222,14 @@ def _parse_summary(
     protocol: str,
     prompt: Optional[str],
     source_label: str,
-) -> Tuple[List[NeighborEntry], bool]:
-    """Parse a summary table. The bool is True when a header was seen."""
+) -> Tuple[List[NeighborEntry], bool, List[str]]:
+    """Parse a summary table.
+
+    Returns ``(entries, header_seen, dropped)``. ``dropped`` holds table rows
+    that look like neighbor rows but whose ports could not be read.
+    """
     entries: List[NeighborEntry] = []
+    dropped: List[str] = []
     header_seen = False
     pending = ""
     for raw_line in block:
@@ -230,7 +247,11 @@ def _parse_summary(
             continue
         spans = _iface_spans(line)
         if not spans:
-            pending = f"{pending}{line.strip()}"
+            if len(line.split()) >= 3 and _PORT_NUMBER.search(line):
+                dropped.append(f"{pending} {line.strip()}".strip())
+                pending = ""
+            else:
+                pending = f"{pending}{line.strip()}"
             continue
         local = spans[0]
         before = line[: local.start()].strip()
@@ -246,7 +267,9 @@ def _parse_summary(
         entry = _make_entry(protocol, prompt, local.group(0), device_id, remote_port, source_label)
         if entry:
             entries.append(entry)
-    return entries, header_seen
+        else:
+            dropped.append(f"{'' if before else device_id} {line.strip()}".strip())
+    return entries, header_seen, dropped
 
 
 def _parse_detail(
@@ -254,57 +277,74 @@ def _parse_detail(
     protocol: str,
     prompt: Optional[str],
     source_label: str,
-) -> List[NeighborEntry]:
-    entries: List[NeighborEntry] = []
-    device_id = ""
-    system_name = ""
-    local_port = ""
-    remote_port = ""
+) -> Tuple[List[NeighborEntry], List[str]]:
+    """Parse a detail listing. Returns ``(entries, dropped)``.
 
-    def flush() -> None:
-        nonlocal local_port, remote_port
-        raw_id = system_name or device_id
-        entry = _make_entry(protocol, prompt, local_port, raw_id, remote_port, source_label)
-        if entry:
-            entries.append(entry)
-        local_port = ""
-        remote_port = ""
+    An entry ends with its block: a dashed line, the next ``Device ID:``, a
+    second ``Chassis id:``, local port or remote port line, or the end of the
+    output. IOS-XE and IOS-XR print ``System Name`` after ``Port id``, and
+    NX-OS prints ``Port id`` before ``Local Port id``, so the neighbor name
+    is only known when the block is complete.
+    """
+    entries: List[NeighborEntry] = []
+    dropped: List[str] = []
+    current = {"device_id": "", "system_name": "", "local": "", "remote": "", "chassis": ""}
+
+    def finish() -> None:
+        local_port, remote_port = current["local"], current["remote"]
+        if local_port or remote_port:
+            raw_id = current["system_name"] or current["device_id"]
+            entry = _make_entry(protocol, prompt, local_port, raw_id, remote_port, source_label)
+            if entry:
+                entries.append(entry)
+            else:
+                dropped.append(
+                    f"Device ID {raw_id or '?'}, Interface {local_port or '?'}, "
+                    f"Port ID {remote_port or '?'}"
+                )
+        current.update(device_id="", system_name="", local="", remote="", chassis="")
 
     for raw_line in block:
         line = raw_line.strip()
         if not line or _TOTAL.search(line):
             continue
+        if _DETAIL_SEPARATOR.match(line):
+            finish()
+            continue
         labeled = _DEVICE_ID_LABEL.match(line)
         if labeled:
-            if local_port or remote_port:
-                flush()
-            device_id = labeled.group(1).strip()
-            system_name = ""
+            finish()
+            current["device_id"] = labeled.group(1).strip()
+            continue
+        if _CHASSIS_LABEL.match(line):
+            if current["chassis"]:
+                finish()
+            current["chassis"] = line
             continue
         named = _SYSTEM_NAME.match(line)
         if named:
-            system_name = named.group(1).strip()
+            current["system_name"] = named.group(1).strip()
             continue
         both = _INTERFACE_LABEL.search(line)
         if both:
-            local_port = both.group("local")
-            remote_port = both.group("remote")
-            flush()
+            if current["local"] or current["remote"]:
+                finish()
+            current["local"] = both.group("local")
+            current["remote"] = both.group("remote")
             continue
-        local_only = re.match(r"(?i)^(?:Interface|Local Intf):\s*([^\s,]+)", line)
+        local_only = _LOCAL_LABEL.match(line)
         if local_only:
-            if local_port or remote_port:
-                flush()
-            local_port = local_only.group(1)
+            if current["local"]:
+                finish()
+            current["local"] = local_only.group(1)
             continue
-        port_only = re.match(r"(?i)^Port id(?:\s*\([^)]*\))?\s*:\s*([^\s,]+)", line)
+        port_only = _PORT_ID_LABEL.match(line)
         if port_only:
-            remote_port = port_only.group(1)
-            if local_port:
-                flush()
-    if local_port or remote_port:
-        flush()
-    return entries
+            if current["remote"]:
+                finish()
+            current["remote"] = port_only.group(1)
+    finish()
+    return entries, dropped
 
 
 def extract_neighbor_entries(text: str, source_label: str = "") -> Tuple[List[NeighborEntry], List[str]]:
@@ -335,14 +375,20 @@ def extract_neighbor_entries(text: str, source_label: str = "") -> Tuple[List[Ne
             index = nxt
             continue
         parsed: List[NeighborEntry] = []
+        dropped: List[str] = []
         header_seen = False
         if detail:
-            parsed = _parse_detail(block, protocol, prompt, source_label)
+            parsed, dropped = _parse_detail(block, protocol, prompt, source_label)
         if not parsed:
-            parsed, header_seen = _parse_summary(block, protocol, prompt, source_label)
+            parsed, header_seen, dropped = _parse_summary(block, protocol, prompt, source_label)
         if not parsed and not header_seen:
-            parsed = _parse_detail(block, protocol, prompt, source_label)
+            parsed, dropped = _parse_detail(block, protocol, prompt, source_label)
         entries.extend(parsed)
+        for row in dropped:
+            notes.append(
+                f"{source_label or 'input'}: ignored a {protocol.upper()} row whose "
+                f"ports could not be read: {row[:160]}"
+            )
         index = nxt
     return entries, notes
 

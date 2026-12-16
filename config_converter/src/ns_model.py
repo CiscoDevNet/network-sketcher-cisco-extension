@@ -188,23 +188,43 @@ class NSModel:
 # order; the first hit yields the canonical type token, and whatever follows
 # the matched prefix becomes the "number" portion (joined with a single space).
 #
-# NS validates port names against this family of standard Cisco interface
-# types and REJECTS anything else with "Invalid from_port". Both full names and
-# common abbreviations (Gi, Te, Fa, Lo, Po, Se, Tu, Vl ...) must therefore be
-# canonicalised. Single-letter abbreviations use a (?=\d) lookahead so they only
-# match when an interface number actually follows.
+# NS rejects a port name whose type and number are not separated by a space
+# ("Invalid from_port"), and one bad name fails the whole l1_link_bulk batch.
+# Full names and common abbreviations (Gi, Te, Fa, Lo, Po, Se, Tu, Vl ...) are
+# canonicalised here; a type not listed keeps its spelling and still gets the
+# space. Short abbreviations use a (?=\d) lookahead so they only match when an
+# interface number actually follows.
 _IFACE_TYPE_PATTERNS = [
-    (re.compile(r"^FourHundredGigE", re.IGNORECASE), "FourHundredGigE"),
+    (re.compile(r"^FourHundredGig(?:abitEthernet|E)?", re.IGNORECASE), "FourHundredGigE"),
+    (re.compile(r"^Fou(?=\d)", re.IGNORECASE), "FourHundredGigE"),
     (re.compile(r"^FH(?=\d)", re.IGNORECASE), "FourHundredGigE"),
-    (re.compile(r"^TwentyFiveGigE", re.IGNORECASE), "TwentyFiveGigE"),
+    (re.compile(r"^EightHundredGig(?:abitEthernet|E)", re.IGNORECASE), "EightHundredGigE"),
+    (re.compile(r"^Eig(?=\d)", re.IGNORECASE), "EightHundredGigE"),
+    (re.compile(r"^EH(?=\d)", re.IGNORECASE), "EightHundredGigE"),
+    (re.compile(r"^TwoHundredGig(?:abitEthernet|E)", re.IGNORECASE), "TwoHundredGigE"),
+    (re.compile(r"^TH(?=\d)", re.IGNORECASE), "TwoHundredGigE"),
+    (re.compile(r"^TwentyFiveGig(?:abitEthernet|E)", re.IGNORECASE), "TwentyFiveGigE"),
     (re.compile(r"^Twe(?=\d)", re.IGNORECASE), "TwentyFiveGigE"),
+    (re.compile(r"^TF(?=\d)", re.IGNORECASE), "TwentyFiveGigE"),
+    (re.compile(r"^TwoGigabitEthernet", re.IGNORECASE), "TwoGigabitEthernet"),
+    (re.compile(r"^Two?(?=\d)", re.IGNORECASE), "TwoGigabitEthernet"),
+    (re.compile(r"^FiftyGig(?:abitEthernet|E)", re.IGNORECASE), "FiftyGigE"),
+    (re.compile(r"^Fif(?=\d)", re.IGNORECASE), "FiftyGigE"),
+    (re.compile(r"^FiveGigabitEthernet", re.IGNORECASE), "FiveGigabitEthernet"),
+    (re.compile(r"^Fiv(?=\d)", re.IGNORECASE), "FiveGigabitEthernet"),
+    (re.compile(r"^AppGigabitEthernet", re.IGNORECASE), "AppGigabitEthernet"),
+    (re.compile(r"^App(?=\d)", re.IGNORECASE), "AppGigabitEthernet"),
+    (re.compile(r"^Ap(?=\d)", re.IGNORECASE), "AppGigabitEthernet"),
     (re.compile(r"^FortyGigabitEthernet", re.IGNORECASE), "FortyGigabitEthernet"),
     (re.compile(r"^FortyGigE", re.IGNORECASE), "FortyGigabitEthernet"),
+    (re.compile(r"^For(?=\d)", re.IGNORECASE), "FortyGigabitEthernet"),
     (re.compile(r"^Fo(?=\d)", re.IGNORECASE), "FortyGigabitEthernet"),
-    (re.compile(r"^HundredGigE", re.IGNORECASE), "HundredGigE"),
+    (re.compile(r"^HundredGig(?:abitEthernet|E)", re.IGNORECASE), "HundredGigE"),
+    (re.compile(r"^Hun(?=\d)", re.IGNORECASE), "HundredGigE"),
     (re.compile(r"^Hu(?=\d)", re.IGNORECASE), "HundredGigE"),
     (re.compile(r"^TenGigabitEthernet", re.IGNORECASE), "TenGigabitEthernet"),
     (re.compile(r"^TenGigE", re.IGNORECASE), "TenGigabitEthernet"),
+    (re.compile(r"^Ten(?=\d)", re.IGNORECASE), "TenGigabitEthernet"),
     (re.compile(r"^Te(?=\d)", re.IGNORECASE), "TenGigabitEthernet"),
     (re.compile(r"^GigabitEthernet", re.IGNORECASE), "GigabitEthernet"),
     (re.compile(r"^GigE", re.IGNORECASE), "GigabitEthernet"),
@@ -233,6 +253,7 @@ _IFACE_TYPE_PATTERNS = [
     # canonical type to eliminate the warning completely (see that helper's
     # docstring for the full rationale).
     (re.compile(r"^MgmtEth", re.IGNORECASE), "MgmtEth"),
+    (re.compile(r"^Mgm?(?=\d)", re.IGNORECASE), "MgmtEth"),
     (re.compile(r"^Mgmt", re.IGNORECASE), "mgmt"),
     (re.compile(r"^mgmt", re.IGNORECASE), "mgmt"),
     (re.compile(r"^Loopback", re.IGNORECASE), "Loopback"),
@@ -259,6 +280,22 @@ _IFACE_TYPE_PATTERNS = [
     (re.compile(r"^E(?=\d)", re.IGNORECASE), "Ethernet"),
     (re.compile(r"^G(?=\d)", re.IGNORECASE), "GigabitEthernet"),
 ]
+
+KNOWN_PORT_TYPES = frozenset(canonical for _pat, canonical in _IFACE_TYPE_PATTERNS)
+
+# Short port names whose type depends on the OS that printed them. ``Fi`` is
+# FiveGigabitEthernet on IOS-XE and FiftyGigE on IOS-XR. ``Two`` (IOS CDP
+# summary) is TwoGigabitEthernet, or TwoHundredGigE for an IOS-XR port. Early
+# IOS-XR 7 releases printed FourHundredGigE as ``F``. normalise_port_name()
+# reads ``Two`` as TwoGigabitEthernet and leaves ``Fi`` and ``F`` unchanged;
+# topology_mapper resolves all three per device.
+AMBIGUOUS_PORT_TOKENS: Dict[str, Dict[str, str]] = {
+    "fi": {"ios": "FiveGigabitEthernet", "iosxe": "FiveGigabitEthernet", "iosxr": "FiftyGigE"},
+    "two": {"ios": "TwoGigabitEthernet", "iosxe": "TwoGigabitEthernet", "iosxr": "TwoHundredGigE"},
+    "f": {"iosxr": "FourHundredGigE"},
+}
+
+_UNLISTED_TYPE = re.compile(r"^([A-Za-z][A-Za-z_-]*?)(\d\S*)$")
 
 
 def _numericise_path_segments(remainder: str) -> str:
@@ -301,6 +338,9 @@ def normalise_port_name(raw: str) -> str:
         Gi0/0                  -> GigabitEthernet 0/0
         Vlan100                -> Vlan 100
         Lo0                    -> Loopback 0
+        Ten2/3                 -> TenGigabitEthernet 2/3
+        Cellular0/1/0          -> Cellular 0/1/0     (type not listed:
+                                   spelling kept, space added)
         MgmtEth0/RP0/CPU0/0    -> MgmtEth 0/0/0/0    (IOS-XR, see
                                    _numericise_path_segments docstring for why
                                    "RP0"/"CPU0" are reduced to their digits)
@@ -317,7 +357,10 @@ def normalise_port_name(raw: str) -> str:
                 remainder = _numericise_path_segments(remainder)
             return f"{canonical} {remainder}" if remainder else canonical
 
-    return raw  # unknown form: leave as-is (NS may still reject it)
+    unlisted = _UNLISTED_TYPE.match(raw)
+    if unlisted:
+        return f"{unlisted.group(1)} {unlisted.group(2)}"
+    return raw
 
 
 # ---------------------------------------------------------------------------

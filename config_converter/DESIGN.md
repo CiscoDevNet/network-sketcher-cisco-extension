@@ -309,7 +309,24 @@ itself as the source of truth").
   keywords). **Exception:** `show cdp neighbors` and `show lldp neighbors` (including abbreviations
   such as `sh cdp neig`, `sho cdp nei det`; the word-by-word rules are in `classify_neighbor_command()`
   and in `config_converter/README.md`, "CDP / LLDP neighbor tables") are read by `neighbor_parser.py`
-  and become L1 links. `show lldp neighbours` (British spelling) is not read. A file that is only
+  and become L1 links. `show lldp neighbours` (British spelling) is not read. The three-letter
+  port names of the IOS summary table (`Ten`, `Two`, `Fiv`, `App`, `Twe`, `For`, `Fif`, `Hun`,
+  `Fou`, `Eig`, `Ser`, `Fas`, `Gig`), the IOS-XE short names (`Tw`, `Twe`, `Fif`, `Fou`, `Ap`)
+  and the IOS-XR short names (`TF`, `TH`, `FH`, `EH`, `Mg`) are matched by `_IFACE` and
+  normalised by `_IFACE_TYPE_PATTERNS` in `ns_model.py`, with the full names `FiftyGigE`,
+  `TwoHundredGigE`, `EightHundredGigE` and `Serial`; `config_parser._IFACE_KIND_RE` treats the
+  50G/200G/800G names as physical. `Fi` (FiveGigabitEthernet on IOS-XE, FiftyGigE on IOS-XR),
+  `Two` (TwoGigabitEthernet, or TwoHundredGigE for an IOS-XR port) and `F` (FourHundredGigE on
+  early IOS-XR 7) are listed in `AMBIGUOUS_PORT_TOKENS`; `_neighbor_port()` in
+  `topology_mapper.py` resolves them from the owning device's running-config (one interface of a
+  candidate type with that number), then its `os_family`. Two matches, or an OS without that
+  name, is reported, not drawn. For a neighbor that is not in the input, a number with four or
+  more parts is read as IOS-XR naming, the row is drawn to the placeholder, and the reading is a
+  `note` row. `_parse_detail()` finishes an entry at its block boundary (dashed line, next
+  `Device ID:` or `Chassis id:`, end of output) and reads `Local Intf:`, IOS-XR
+  `Local Interface:` and NX-OS `Local Port id:`, so `System Name:` printed after `Port id:` is
+  credited to the right port. A table row whose ports cannot be read is
+  reported as ignored and does not become the device ID of the next wrapped row. A file that is only
   that show output is not turned into a device; the prompt hostname is matched to a device already
   loaded from a running-config. IOS-XR CDP is ignored. ASA CDP/LLDP is ignored. FTD LLDP is read.
   A device that a neighbor table describes (own table, or named by another table) is excluded from

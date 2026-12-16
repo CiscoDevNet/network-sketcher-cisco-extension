@@ -304,8 +304,11 @@ _IFACE_KIND_RE = [
     (re.compile(r"^nve(?=\s*\d)", re.IGNORECASE), "tunnel"),
     (re.compile(r"^(?:port-?channel|po|bundle-?ether|be)(?=\s*\d)", re.IGNORECASE), "portchannel"),
     (re.compile(
-        r"^(?:twentyfivegige|twe|fortygigabitethernet|fortygige|fo|"
-        r"hundredgige|hu|tengigabitethernet|tengige|te|"
+        r"^(?:eighthundredgig(?:abitethernet|e)|fourhundredgig(?:abitethernet|e)?|"
+        r"twohundredgig(?:abitethernet|e)|fiftygig(?:abitethernet|e)|"
+        r"twogigabitethernet|fivegigabitethernet|appgigabitethernet|"
+        r"twentyfivegig(?:abitethernet|e)|twe|fortygigabitethernet|fortygige|fo|"
+        r"hundredgig(?:abitethernet|e)|hu|tengigabitethernet|tengige|te|"
         r"gigabitethernet|gige|gig|gi|fastethernet|fas|fa|"
         r"ethernet|eth|et|serial|ser|se|e|g)(?=\s*\d)",
         re.IGNORECASE), "physical"),
