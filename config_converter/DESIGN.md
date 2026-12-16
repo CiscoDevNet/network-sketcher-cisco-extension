@@ -322,7 +322,12 @@ itself as the source of truth").
   candidate type with that number), then its `os_family`. Two matches, or an OS without that
   name, is reported, not drawn. For a neighbor that is not in the input, a number with four or
   more parts is read as IOS-XR naming, the row is drawn to the placeholder, and the reading is a
-  `note` row. `_parse_detail()` finishes an entry at its block boundary (dashed line, next
+  `note` row. That placeholder is named after the neighbor hostname and uses the reported port
+  (`router_for()` in `apply_neighbor_links()`); an invalid name, an unreadable port or a port that
+  is already used falls back to `Dummy_RT_<n>` / `Dummy <n>`. Inferred devices are told apart by
+  the `inferred` stencil tag, not by the `Dummy_` prefix. In `synthesize_portchannel_member_links()`
+  the fallback `Dummy_L2_<n>` is created only for members that are still unlinked and not
+  shutdown; `apply_parsed_configs()` bundles only members that have an L1 link. `_parse_detail()` finishes an entry at its block boundary (dashed line, next
   `Device ID:` or `Chassis id:`, end of output) and reads `Local Intf:`, IOS-XR
   `Local Interface:` and NX-OS `Local Port id:`, so `System Name:` printed after `Port id:` is
   credited to the right port. A table row whose ports cannot be read is
@@ -787,6 +792,9 @@ The inferred-device naming convention is confirmed as follows (the previous prop
   `Dummy_RT_1`). Do not use a global sequence number across types.
 - **Interface name**: `Dummy <n>` — `<n>` is a **0-based sequence number within that device**
   (e.g. the first port on `Dummy_L2_1` is `Dummy 0`; the second is `Dummy 1`).
+- **Exception (CDP/LLDP)**: a neighbor named by a CDP/LLDP table but not in the input keeps that
+  hostname as its device name and the reported port names (§4.1.1, neighbor tables). It is still gray
+  and tagged `inferred`.
 
 | Type Code | Corresponding NS Stencil Type | Purpose |
 |---|---|---|

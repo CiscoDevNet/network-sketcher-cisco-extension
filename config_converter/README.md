@@ -179,8 +179,15 @@ the console and in the `config_report.md` notes, with the reason.
   `Dummy_L2_<n>` and star-connect them. The same neighbor on two local
   ports is two cables, with no dummy switch.
 - When CDP and LLDP disagree, CDP is drawn and the LLDP row is reported.
-- A neighbor hostname that is not in the input becomes a gray `Dummy_RT_<n>`,
-  the same placeholder rule as an unmatched subnet.
+- A neighbor hostname that is not in the input becomes a gray placeholder
+  named after that hostname, with the port the neighbor table reports
+  (`EXT-RTR` `GigabitEthernet 1/1`). When the name is not a valid device name,
+  or the port cannot be read or is already used by another cable, it falls
+  back to `Dummy_RT_<n>` / `Dummy <n>`.
+- A Port-channel whose members are all cabled by CDP/LLDP gets no
+  `Dummy_L2_<n>`. A shutdown member that no neighbor table names is not drawn,
+  and it is left out of `add portchannel_bulk`; a Port-channel with no drawn
+  member is not registered. `config_report.md` lists these members.
 - When both ends of a cable have a neighbor table, the cable is drawn once.
 - A device that a neighbor table describes (its own table, or named in
   another device's table) keeps its SVIs as virtual ports with their IPs.
@@ -269,7 +276,9 @@ Written to the same directory as `--out`:
 
 Every inferred device uses the naming convention `Dummy_<TC>_<n>` (e.g.
 `Dummy_L2_1`, `Dummy_RT_2`, `Dummy_CL_1`) with inferred ports `Dummy 0`,
-`Dummy 1`, … — see `DESIGN.md` section 4.5.1.
+`Dummy 1`, … — see `DESIGN.md` section 4.5.1. The exception is a CDP/LLDP
+neighbor that is not in the input: it keeps the hostname and port names
+its neighbor table reports.
 
 ### Area grouping (L1 diagram)
 
@@ -437,6 +446,19 @@ these automatically:
 - **Neighbor rows that cannot be read are reported.** They are listed in
   `config_report.md`. Before, such a row was dropped without a message, and a
   wrapped row after it could be credited to the wrong device.
+- **Fix: no unconnected `Dummy_L2_<n>` for a CDP-cabled Port-channel.** A
+  Port-channel with no IPv4 address got a dummy switch even when every member
+  was already cabled by CDP/LLDP, so the dummy had no link and was placed in
+  the `Closed` area. It is now made only for members that still need a peer.
+- **Shutdown Port-channel members are not drawn.** They used to be cabled to
+  a `Dummy_L2_<n>`. They are now listed in `config_report.md` and left out of
+  `add portchannel_bulk`.
+- **CDP/LLDP neighbors that are not in the input keep their names.** The
+  gray placeholder is named after the neighbor hostname and uses the port the
+  table reports, instead of `Dummy_RT_<n>` / `Dummy <n>`. In
+  `Input_data/sample1/` the IOS-XR peer is now `LAB-XR-PEER`
+  `GigabitEthernet 0/0/0/1`; its name contains `peer`, so it is placed on the
+  WAN tier and is the device of that segment that links to `Dummy_CL_1`.
 
 ### Untagged (native) VLAN notation
 

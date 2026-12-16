@@ -2206,7 +2206,22 @@ def synthesize_portchannel_member_links(
             if peer is None:
                 # Risk #17 fix (see docstring above): synthesize a
                 # dedicated inferred L2 peer instead of skipping, so every
-                # member becomes a genuine L1 endpoint.
+                # member becomes a genuine L1 endpoint. Members already
+                # cabled by CDP/LLDP keep that cable, and shutdown members
+                # get no cable, so the peer exists only when a member needs it.
+                unlinked = [
+                    name for name in member_inames
+                    if (device, normalise_port_name(name)) not in link_by_endpoint
+                ]
+                shut = [name for name in unlinked if parsed.interfaces[name].shutdown]
+                if shut:
+                    skip_notes.append(
+                        f"{device} {ns_logical_port}: shutdown member(s) "
+                        f"{', '.join(normalise_port_name(n) for n in shut)} not drawn."
+                    )
+                if len(shut) == len(unlinked):
+                    continue
+                member_inames = [name for name in unlinked if name not in shut]
                 code = sten.DUMMY_TYPE_CODES[sten.NS_SWITCH]
                 type_counters[code] = type_counters.get(code, 0) + 1
                 peer_device = f"Dummy_{code}_{type_counters[code]}"
@@ -2474,10 +2489,13 @@ def apply_parsed_configs(
         # the live engine (see that function's docstring for the live-MCP
         # evidence) -- so the logical name no longer needs to ALSO be its
         # own direct L1 link endpoint for ``po_claimed_by_l1`` below.
+        # Only members with an L1 link can be bundled; a shutdown member
+        # left undrawn by step 7.5 would fail with "Port not found".
         channel_groups_with_members: Set[int] = {
             iface.channel_group
-            for iface in cfg_parsed.interfaces.values()
+            for iname, iface in cfg_parsed.interfaces.items()
             if iface.kind in ("physical", "subif") and iface.channel_group is not None
+            and (label, normalise_port_name(iname)) in l1_endpoints
         }
 
         # DESIGN.md section 5 risk #28: the Cisco default-trunk VLAN set for
@@ -2615,8 +2633,9 @@ def apply_parsed_configs(
 
             elif iface.kind in ("physical", "subif"):
                 if iface.channel_group is not None:
-                    po_members.setdefault(iface.channel_group, []).append(ns_port)
-                    st["portchannel"] += 1
+                    if (label, ns_port) in l1_endpoints:
+                        po_members.setdefault(iface.channel_group, []).append(ns_port)
+                        st["portchannel"] += 1
                     continue
                 phys_claimed_by_l1 = (label, ns_port) in l1_endpoints
                 if iface.kind == "subif":
@@ -2811,7 +2830,7 @@ def synthesize_dummy_portchannel_mirrors(model: "NSModel") -> List[str]:
         vlans_by_po.setdefault((seg.device, seg.port), []).extend(seg.vlans)
 
     def _is_dummy(name: str) -> bool:
-        return name.startswith("Dummy_")
+        return _is_inferred(model.devices.get(name))
 
     # Per-Dummy bookkeeping so a Dummy that already carries a Port-channel
     # (existing or just-mirrored) gets a fresh, non-colliding number.
@@ -2906,6 +2925,15 @@ class MapperReport:
     # (device name + which interfaces were closed and why), for
     # config_report.md's isolated-area section.
     closed_device_details: List[str] = field(default_factory=list)
+
+
+_OUTSIDE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+_OUTSIDE_PORT = re.compile(r"^[A-Za-z][A-Za-z0-9_-]* \d[\w/.:-]*$")
+
+
+def _is_inferred(device: Optional[NSDevice]) -> bool:
+    """True for a device the converter made up (gray placeholder)."""
+    return device is not None and "inferred" in (device.stencil.tags or [])
 
 
 def _new_dummy(
@@ -3169,23 +3197,43 @@ def apply_neighbor_links(
 
     unknown_devices: Dict[str, str] = {}
     unknown_ports: Dict[str, int] = {}
+    unknown_used: Dict[str, Set[str]] = defaultdict(set)
     drawn_cables: Set[frozenset] = set()
 
-    def router_for(peer_key: str, peer_label: str) -> Tuple[str, str]:
-        existing = unknown_devices.get(peer_key)
-        if existing:
-            idx = unknown_ports[existing]
-            unknown_ports[existing] = idx + 1
-            return existing, f"Dummy {idx}"
-        device = _new_dummy(
-            sten.NS_ROUTER, "peer",
-            f"CDP/LLDP neighbor {peer_label} is not in the input",
-            type_counters, True,
-        )
-        devices.append(device)
-        unknown_devices[peer_key] = device.name
-        unknown_ports[device.name] = 1
-        return device.name, "Dummy 0"
+    def router_for(peer_key: str, peer_label: str, peer_port: str) -> Tuple[str, str]:
+        """Device and port for a neighbor that is not in the input: its
+        own hostname and reported port, or ``Dummy <n>`` when either is
+        unusable or the port is already taken."""
+        key = peer_key.lower()
+        name = unknown_devices.get(key)
+        if name is None:
+            if _OUTSIDE_NAME.match(peer_key) and not peer_key.startswith("Dummy_"):
+                name = peer_key
+                devices.append(NSDevice(
+                    name=name, area="default", row=_TIER[sten.NS_ROUTER],
+                    stencil=sten.map_inferred_peer(
+                        name, "peer",
+                        reason=f"CDP/LLDP neighbor {peer_label} is not in the input",
+                    ),
+                    is_endpoint=True, default_color=GRAY,
+                ))
+            else:
+                device = _new_dummy(
+                    sten.NS_ROUTER, "peer",
+                    f"CDP/LLDP neighbor {peer_label} is not in the input",
+                    type_counters, True,
+                )
+                devices.append(device)
+                name = device.name
+            unknown_devices[key] = name
+            unknown_ports[name] = 0
+        if _OUTSIDE_PORT.match(peer_port or "") and peer_port not in unknown_used[name] \
+                and not name.startswith("Dummy_"):
+            unknown_used[name].add(peer_port)
+            return name, peer_port
+        idx = unknown_ports[name]
+        unknown_ports[name] = idx + 1
+        return name, f"Dummy {idx}"
 
     for (local, local_port), observations in grouped.items():
         cdp = [item for item in observations if item["protocol"] == "cdp"]
@@ -3239,7 +3287,7 @@ def apply_neighbor_links(
                     peer, peer_port = item["remote"], item["remote_port"]
                     claimed.add((peer, peer_port))
                 else:
-                    peer, peer_port = router_for(item["remote"], item["label"])
+                    peer, peer_port = router_for(item["remote"], item["label"], item["remote_port"])
                 links.append(NSL1Link(
                     a_device=switch.name, a_port=f"Dummy {offset}",
                     b_device=peer, b_port=peer_port,
@@ -3259,7 +3307,7 @@ def apply_neighbor_links(
             claimed.add((peer, peer_port))
             shown = item["label"]
         else:
-            peer, peer_port = router_for(item["remote"], item["label"])
+            peer, peer_port = router_for(item["remote"], item["label"], item["remote_port"])
             shown = f"{peer} ({item['label']} not in input)"
         links.append(NSL1Link(
             a_device=local, a_port=local_port,
@@ -3488,8 +3536,12 @@ def build_model(
             "(CDP/LLDP covers this subnet), not an L1 endpoint",
         ))
     report.neighbor_l1_links = len(neighbor_links)
-    report.inferred_l2_switches += sum(1 for dev in neighbor_devices if dev.name.startswith("Dummy_L2_"))
-    report.inferred_peers += sum(1 for dev in neighbor_devices if dev.name.startswith("Dummy_RT_"))
+    report.inferred_l2_switches += sum(
+        1 for dev in neighbor_devices if dev.stencil.stencil_type == sten.NS_SWITCH
+    )
+    report.inferred_peers += sum(
+        1 for dev in neighbor_devices if dev.stencil.stencil_type != sten.NS_SWITCH
+    )
 
     # Step 2 (requirement H): WAN scoring, plus the 'no_matching_peer_in_corpus'
     # booster (DESIGN.md 4.8) now that requirement C's matching is known.

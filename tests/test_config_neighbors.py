@@ -242,9 +242,12 @@ GONE      Gi0/1         120    R          ISR       Gi0/2
         }
         model, _report, parsed = _build(texts)
         self.assertEqual(set(parsed), {"RTA"})
-        self.assertNotIn("GONE", model.devices)
-        self.assertIn("Dummy_RT_1", model.devices)
-        self.assertTrue(any(lk.b_device == "Dummy_RT_1" or lk.a_device == "Dummy_RT_1" for lk in model.l1_links))
+        self.assertIn("inferred", model.devices["GONE"].stencil.tags)
+        self.assertEqual(model.devices["GONE"].stencil.stencil_type, "Router")
+        self.assertFalse(any(name.startswith("Dummy_RT_") for name in model.devices))
+        self.assertIn(
+            ("RTA", "GigabitEthernet 0/1", "GONE", "GigabitEthernet 0/2"), _endpoints(model)
+        )
 
     def test_unmatched_show_file_does_not_create_a_device(self):
         texts = {
@@ -378,7 +381,7 @@ CORE2     Gi0/1         120    R          ISR       Gi0/2
             ends,
         )
         self.assertIn(
-            ("EDGE-XR01", "GigabitEthernet 0/0/0/0", "Dummy_RT_1", "Dummy 0"),
+            ("EDGE-XR01", "GigabitEthernet 0/0/0/0", "LAB-XR-PEER", "GigabitEthernet 0/0/0/1"),
             ends,
         )
         self.assertTrue(any("not drawn" in detail and "mgmt" in detail for _src, detail in report.neighbor_rows))
@@ -873,10 +876,7 @@ class ConfigMatchedAbbreviationTests(unittest.TestCase):
         model, _report, _parsed = _build(_lldp_pair())
         ends = _endpoints(model)
         self.assertIn(("SW1", "TwoGigabitEthernet 1/0/3", "SW2", "TwoGigabitEthernet 1/0/3"), ends)
-        self.assertTrue(any(
-            e[0] == "SW1" and e[1] == "FiveGigabitEthernet 1/0/4" and e[2].startswith("Dummy_RT_")
-            for e in ends
-        ))
+        self.assertIn(("SW1", "FiveGigabitEthernet 1/0/4", "AP7", "GigabitEthernet 0"), ends)
 
     def test_tw_is_two_gig_next_to_a_twenty_five_gig_port(self):
         model, _report, _parsed = _build(_lldp_pair("interface TwentyFiveGigE1/0/3\n"))
@@ -1045,10 +1045,7 @@ class AmbiguousPortTests(unittest.TestCase):
         }
         model, _report, _parsed = _build(texts)
         ends = _endpoints(model)
-        self.assertTrue(any(
-            e[:2] == ("SW1", "TwoGigabitEthernet 1/0/4") and e[2].startswith("Dummy_RT_")
-            for e in ends
-        ))
+        self.assertIn(("SW1", "TwoGigabitEthernet 1/0/4", "AP1", "GigabitEthernet 0"), ends)
         self.assertIn(("SW1", "FourHundredGigE 1/0/27", "PE1", "TwoHundredGigE 0/0/0/1"), ends)
         self.assertIn(("SW1", "TwoGigabitEthernet 1/0/5", "PE2", "TwoHundredGigE 0/0/0/2"), ends)
 
@@ -1105,10 +1102,9 @@ class AmbiguousPortTests(unittest.TestCase):
         }
         model, report, _parsed = _build(texts)
         ends = _endpoints(model)
-        for port in ("TenGigabitEthernet 1/1/1", "TenGigabitEthernet 1/1/2", "TenGigabitEthernet 1/1/3"):
-            self.assertTrue(any(
-                e[:2] == ("SW1", port) and e[2].startswith("Dummy_RT_") for e in ends
-            ), port)
+        self.assertIn(("SW1", "TenGigabitEthernet 1/1/1", "XR-EDGE", "FiftyGigE 0/0/0/7"), ends)
+        self.assertIn(("SW1", "TenGigabitEthernet 1/1/2", "ACC-9", "FiveGigabitEthernet 1/0/9"), ends)
+        self.assertIn(("SW1", "TenGigabitEthernet 1/1/3", "PE9", "TwoHundredGigE 0/0/0/4"), ends)
         notes = [detail for src, detail in report.neighbor_rows if src == "note"]
         joined = "\n".join(notes)
         self.assertIn("Fi 0/0/0/7 read as FiftyGigE 0/0/0/7 (IOS-XR numbering)", joined)
@@ -1288,6 +1284,114 @@ class LldpDetailTests(unittest.TestCase):
         self.assertIn(("SW1", "TenGigabitEthernet 1/1/1", "dist-sw01", "TenGigabitEthernet 1/0/49"), ends)
         self.assertIn(("SW1", "TenGigabitEthernet 1/1/2", "dist-sw02", "TenGigabitEthernet 1/0/50"), ends)
         self.assertEqual(report.neighbor_l1_links, 2)
+
+
+_PC_LAB = {
+    "sw1": """hostname SW1
+interface Port-channel1
+ switchport mode trunk
+interface Port-channel2
+ switchport mode trunk
+ shutdown
+interface Port-channel3
+ switchport mode trunk
+interface Port-channel4
+ switchport mode trunk
+interface GigabitEthernet0/1
+ switchport mode trunk
+ channel-group 1 mode active
+interface GigabitEthernet0/2
+ switchport mode trunk
+ channel-group 1 mode active
+interface GigabitEthernet0/3
+ channel-group 2 mode active
+ shutdown
+interface GigabitEthernet0/4
+ channel-group 2 mode active
+ shutdown
+interface GigabitEthernet0/5
+ channel-group 3 mode active
+interface GigabitEthernet0/6
+ channel-group 3 mode active
+ shutdown
+interface GigabitEthernet0/7
+ channel-group 4 mode active
+interface GigabitEthernet0/8
+ channel-group 4 mode active
+SW1#show cdp neighbors
+Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID
+SW2              Gig 0/1           120        S I         WS-C3850  Gig 0/1
+SW2              Gig 0/2           120        S I         WS-C3850  Gig 0/2
+EXT-RTR.lab      Gig 0/7           120        R           ISR4451   Gig 1/1
+EXT-RTR.lab      Gig 0/8           120        R           ISR4451   Gig 1/2
+""",
+    "sw2": """hostname SW2
+interface Port-channel1
+ switchport mode trunk
+interface GigabitEthernet0/1
+ channel-group 1 mode active
+interface GigabitEthernet0/2
+ channel-group 1 mode active
+""",
+}
+
+
+class PortChannelPeerTests(unittest.TestCase):
+    """Port-channel peers: no empty Dummy_L2, no shutdown cables, named outside peers."""
+
+    def setUp(self):
+        self.model, self.report, _parsed = _build(_PC_LAB)
+        self.ends = _endpoints(self.model)
+
+    def test_members_cabled_by_cdp_get_no_dummy_switch(self):
+        self.assertIn(("SW1", "GigabitEthernet 0/1", "SW2", "GigabitEthernet 0/1"), self.ends)
+        self.assertIn(("SW1", "GigabitEthernet 0/2", "SW2", "GigabitEthernet 0/2"), self.ends)
+        switches = [name for name in self.model.devices if name.startswith("Dummy_L2_")]
+        self.assertEqual(len(switches), 1, switches)
+        linked = {lk.a_device for lk in self.model.l1_links} | {lk.b_device for lk in self.model.l1_links}
+        self.assertTrue(all(name in linked for name in self.model.devices))
+
+    def test_shutdown_members_are_not_drawn_or_bundled(self):
+        ports = {(lk.a_device, lk.a_port) for lk in self.model.l1_links}
+        ports |= {(lk.b_device, lk.b_port) for lk in self.model.l1_links}
+        for port in ("GigabitEthernet 0/3", "GigabitEthernet 0/4", "GigabitEthernet 0/6"):
+            self.assertNotIn(("SW1", port), ports)
+        bundles = {(pc.device, pc.portchannel_name): pc.physical_ports for pc in self.model.port_channels}
+        self.assertNotIn(("SW1", "Port-channel 2"), bundles)
+        self.assertEqual(bundles[("SW1", "Port-channel 3")], ["GigabitEthernet 0/5"])
+        self.assertTrue(any("shutdown member" in note for note in self.report.notes))
+        script = build_command_script(self.model).text()
+        self.assertNotIn("GigabitEthernet 0/3", script)
+
+    def test_outside_peer_uses_its_hostname_and_ports(self):
+        self.assertIn(("SW1", "GigabitEthernet 0/7", "EXT-RTR", "GigabitEthernet 1/1"), self.ends)
+        self.assertIn(("SW1", "GigabitEthernet 0/8", "EXT-RTR", "GigabitEthernet 1/2"), self.ends)
+        self.assertIn("inferred", self.model.devices["EXT-RTR"].stencil.tags)
+        bundles = {(pc.device, pc.portchannel_name): pc.physical_ports for pc in self.model.port_channels}
+        self.assertEqual(
+            bundles[("EXT-RTR", "Port-channel 1")], ["GigabitEthernet 1/1", "GigabitEthernet 1/2"]
+        )
+
+    def test_taken_or_unreadable_outside_port_falls_back_to_dummy(self):
+        texts = {
+            "sw1": """hostname SW1
+interface GigabitEthernet0/1
+interface GigabitEthernet0/2
+SW1#show cdp neighbors
+Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID
+EXT              Gig 0/1           120        R           ISR4451   Gig 0/9
+""",
+            "sw2": """hostname SW2
+interface GigabitEthernet0/1
+SW2#show cdp neighbors
+Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID
+EXT              Gig 0/1           120        R           ISR4451   Gig 0/9
+""",
+        }
+        model, _report, _parsed = _build(texts)
+        ends = _endpoints(model)
+        self.assertIn(("SW1", "GigabitEthernet 0/1", "EXT", "GigabitEthernet 0/9"), ends)
+        self.assertIn(("SW2", "GigabitEthernet 0/1", "EXT", "Dummy 0"), ends)
 
 
 if __name__ == "__main__":
